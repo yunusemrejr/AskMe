@@ -1,0 +1,28 @@
+[package]
+name = "askme"
+version = "0.1.0"
+edition = "2021"
+authors = ["Yunus Emre Vurgun"]
+description = "Compact edge-optimized multimodal local semantic search desktop app with 100% custom pure-Rust neural networks."
+license = "MIT"
+readme = "README.md"
+
+# Zero third-party crate dependencies: every neural network, DSP transform,
+# compression/archive/document/media decoder, quantized index, and GUI wrapper
+# is written directly in Rust for minimal binary size and instant clean builds.
+[dependencies]
+
+[lib]
+name = "askme"
+path = "src/lib.rs"
+
+[[bin]]
+name = "askme"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

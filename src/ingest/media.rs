@@ -1,0 +1,774 @@
+//! Universal Image, Audio, and Video Decoders.
+//!
+//! - **Pure-Rust Zero-Dependency Decoders**: PNG (all 5 scanline filters,
+//!   RGB/RGBA/Gray/GrayAlpha/Palette/16-bit), BMP (24/32-bit), PPM/PGM, and
+//!   WAV (8/16/24/32-bit PCM & IEEE float32 with linear resampling to 16 kHz).
+//! - **Streaming `ffmpeg` / `ffprobe` Bridge**: Decodes JPEG, WebP, GIF, TIFF,
+//!   MP3, OGG, FLAC, M4A, OPUS, MP4, MKV, WEBM, MOV, AVI at native C/AVX2
+//!   speed without bloating AskMe's binary size.
+
+use std::path::Path;
+use std::process::Command;
+
+use crate::ingest::deflate::inflate_zlib;
+use crate::ml::audio_net::AUDIO_SR;
+use crate::ml::vision_net::RgbImage;
+
+/// Probed metadata of a video or audio file.
+#[derive(Clone, Debug, Default)]
+pub struct MediaProbe {
+    pub duration_sec: f32,
+    pub width: usize,
+    pub height: usize,
+    pub has_audio: bool,
+    pub has_subtitles: bool,
+}
+
+/// Synchronized frames, audio track, and optional subtitles extracted from a video.
+#[derive(Clone, Debug)]
+pub struct ExtractedVideo {
+    pub probe: MediaProbe,
+    /// Sampled frames paired with their exact timestamp in seconds.
+    pub frames: Vec<(f32, RgbImage)>,
+    /// Mono 16 kHz PCM audio track (if present).
+    pub audio_pcm: Vec<f32>,
+    /// Time-aligned subtitle cues `(start_sec, end_sec, text)`.
+    pub subtitles: Vec<(f32, f32, String)>,
+}
+
+/// Decodes any image from memory or disk into an [`RgbImage`].
+///
+/// Uses pure-Rust decoders for PNG, BMP, and PPM/PGM first, falling back to
+/// `ffmpeg` for JPEG, WebP, GIF, TIFF, HEIC, AVIF, etc.
+pub fn decode_image(bytes: &[u8], disk_path: Option<&Path>) -> Result<RgbImage, String> {
+    if bytes.len() >= 8 && bytes[0..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
+        if let Ok(img) = decode_png(bytes) {
+            return Ok(img);
+        }
+    }
+    if bytes.len() >= 54 && &bytes[0..2] == b"BM" {
+        if let Ok(img) = decode_bmp(bytes) {
+            return Ok(img);
+        }
+    }
+    if bytes.len() >= 10 && (&bytes[0..2] == b"P6" || &bytes[0..2] == b"P5") {
+        if let Ok(img) = decode_pnm(bytes) {
+            return Ok(img);
+        }
+    }
+    decode_image_ffmpeg(bytes, disk_path, 384, 384)
+}
+
+/// Decodes an image scaled to fit inside `(max_w, max_h)` for crisp GUI previewing.
+pub fn decode_image_preview(path: &Path, max_w: usize, max_h: usize) -> Result<RgbImage, String> {
+    if let Ok(bytes) = std::fs::read(path) {
+        if bytes.len() >= 8 && bytes[0..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
+            if let Ok(img) = decode_png(&bytes) {
+                return Ok(fit_image(&img, max_w, max_h));
+            }
+        }
+        if bytes.len() >= 54 && &bytes[0..2] == b"BM" {
+            if let Ok(img) = decode_bmp(&bytes) {
+                return Ok(fit_image(&img, max_w, max_h));
+            }
+        }
+        return decode_image_ffmpeg(&bytes, Some(path), max_w, max_h);
+    }
+    Err("could not read image file".into())
+}
+
+/// Pure-Rust PNG decoder (RGB, RGBA, Grayscale, GrayAlpha, Palette; 8- and 16-bit).
+pub fn decode_png(bytes: &[u8]) -> Result<RgbImage, String> {
+    if bytes.len() < 33 || bytes[0..8] != [137, 80, 78, 71, 13, 10, 26, 10] {
+        return Err("not a valid PNG".into());
+    }
+    let mut pos = 8usize;
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut bit_depth = 0u8;
+    let mut color_type = 0u8;
+    let mut interlace = 0u8;
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut idat = Vec::new();
+
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start.saturating_add(len);
+        if data_end + 4 > bytes.len() {
+            break;
+        }
+        let chunk = &bytes[data_start..data_end];
+        match ctype {
+            b"IHDR" if chunk.len() >= 13 => {
+                width = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+                height = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
+                bit_depth = chunk[8];
+                color_type = chunk[9];
+                interlace = chunk[12];
+            }
+            b"PLTE" => {
+                for rgb in chunk.chunks_exact(3) {
+                    palette.push([rgb[0], rgb[1], rgb[2]]);
+                }
+            }
+            b"IDAT" => idat.extend_from_slice(chunk),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = data_end + 4;
+    }
+
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return Err("invalid or oversized PNG dimensions".into());
+    }
+    if interlace != 0 || (bit_depth != 8 && bit_depth != 16) {
+        return Err("unsupported interlaced or sub-byte PNG; fallback to ffmpeg".into());
+    }
+
+    let channels = match color_type {
+        0 => 1usize,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        _ => return Err("unsupported PNG color type".into()),
+    };
+    let bpp = channels * (bit_depth as usize / 8);
+    let stride = width * bpp;
+    let expected = height * (stride + 1);
+    let raw = inflate_zlib(&idat, expected.max(1024) + 64)?;
+    if raw.len() < expected {
+        return Err("truncated PNG IDAT".into());
+    }
+
+    let mut prev_row = vec![0u8; stride];
+    let mut cur_row = vec![0u8; stride];
+    let mut rgb_out = vec![0u8; width * height * 3];
+
+    for y in 0..height {
+        let row_off = y * (stride + 1);
+        let filter = raw[row_off];
+        let src = &raw[row_off + 1..row_off + 1 + stride];
+
+        for i in 0..stride {
+            let a = if i >= bpp { cur_row[i - bpp] } else { 0 };
+            let b = prev_row[i];
+            let c = if i >= bpp { prev_row[i - bpp] } else { 0 };
+            cur_row[i] = match filter {
+                0 => src[i],
+                1 => src[i].wrapping_add(a),
+                2 => src[i].wrapping_add(b),
+                3 => src[i].wrapping_add((((a as u16) + (b as u16)) >> 1) as u8),
+                4 => src[i].wrapping_add(paeth_predictor(a, b, c)),
+                _ => return Err("unknown PNG scanline filter".into()),
+            };
+        }
+
+        let step = if bit_depth == 16 { 2 } else { 1 };
+        for x in 0..width {
+            let base = x * bpp;
+            let dst = (y * width + x) * 3;
+            match color_type {
+                0 => {
+                    let v = cur_row[base];
+                    rgb_out[dst] = v;
+                    rgb_out[dst + 1] = v;
+                    rgb_out[dst + 2] = v;
+                }
+                2 | 6 => {
+                    rgb_out[dst] = cur_row[base];
+                    rgb_out[dst + 1] = cur_row[base + step];
+                    rgb_out[dst + 2] = cur_row[base + 2 * step];
+                }
+                3 => {
+                    let idx = cur_row[base] as usize;
+                    let col = palette.get(idx).copied().unwrap_or([0, 0, 0]);
+                    rgb_out[dst] = col[0];
+                    rgb_out[dst + 1] = col[1];
+                    rgb_out[dst + 2] = col[2];
+                }
+                4 => {
+                    let v = cur_row[base];
+                    rgb_out[dst] = v;
+                    rgb_out[dst + 1] = v;
+                    rgb_out[dst + 2] = v;
+                }
+                _ => {}
+            }
+        }
+        prev_row.copy_from_slice(&cur_row);
+    }
+
+    Ok(RgbImage {
+        width,
+        height,
+        data: rgb_out,
+    })
+}
+
+#[inline]
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a as i32;
+    let bi = b as i32;
+    let ci = c as i32;
+    let p = ai + bi - ci;
+    let pa = (p - ai).abs();
+    let pb = (p - bi).abs();
+    let pc = (p - ci).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// Pure-Rust uncompressed 24/32-bit BMP decoder.
+pub fn decode_bmp(bytes: &[u8]) -> Result<RgbImage, String> {
+    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+        return Err("invalid BMP".into());
+    }
+    let data_off = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+    let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs() as usize;
+    let raw_h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+    let height = raw_h.unsigned_abs() as usize;
+    let top_down = raw_h < 0;
+    let bpp = u16::from_le_bytes([bytes[28], bytes[29]]);
+    let comp = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
+    if (bpp != 24 && bpp != 32) || comp != 0 || width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return Err("unsupported BMP variant".into());
+    }
+    let px_bytes = (bpp / 8) as usize;
+    let row_stride = ((width * px_bytes) + 3) & !3;
+    if data_off + row_stride * height > bytes.len() {
+        return Err("truncated BMP pixel array".into());
+    }
+    let mut out = vec![0u8; width * height * 3];
+    for y in 0..height {
+        let src_y = if top_down { y } else { height - 1 - y };
+        let row = &bytes[data_off + src_y * row_stride..];
+        for x in 0..width {
+            let s = x * px_bytes;
+            let d = (y * width + x) * 3;
+            out[d] = row[s + 2];
+            out[d + 1] = row[s + 1];
+            out[d + 2] = row[s];
+        }
+    }
+    Ok(RgbImage {
+        width,
+        height,
+        data: out,
+    })
+}
+
+/// Pure-Rust binary PPM (`P6`) and PGM (`P5`) decoder.
+pub fn decode_pnm(bytes: &[u8]) -> Result<RgbImage, String> {
+    let is_rgb = bytes.starts_with(b"P6");
+    let mut i = 2usize;
+    let mut nums = Vec::new();
+    while nums.len() < 3 && i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if start < i {
+            let val = std::str::from_utf8(&bytes[start..i])
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or_else(|| "invalid PNM header".to_string())?;
+            nums.push(val);
+        } else {
+            break;
+        }
+    }
+    if nums.len() < 3 || i >= bytes.len() {
+        return Err("incomplete PNM header".into());
+    }
+    i += 1; // single whitespace separator
+    let (w, h) = (nums[0], nums[1]);
+    let mut out = vec![0u8; w * h * 3];
+    if is_rgb {
+        if i + w * h * 3 > bytes.len() {
+            return Err("truncated PPM".into());
+        }
+        out.copy_from_slice(&bytes[i..i + w * h * 3]);
+    } else {
+        if i + w * h > bytes.len() {
+            return Err("truncated PGM".into());
+        }
+        for idx in 0..(w * h) {
+            let v = bytes[i + idx];
+            out[idx * 3] = v;
+            out[idx * 3 + 1] = v;
+            out[idx * 3 + 2] = v;
+        }
+    }
+    Ok(RgbImage {
+        width: w,
+        height: h,
+        data: out,
+    })
+}
+
+fn decode_image_ffmpeg(
+    bytes: &[u8],
+    disk_path: Option<&Path>,
+    max_w: usize,
+    max_h: usize,
+) -> Result<RgbImage, String> {
+    let tmp_path;
+    let path = if let Some(p) = disk_path {
+        p.to_path_buf()
+    } else {
+        let p = std::env::temp_dir().join(format!("askme_img_{}.bin", std::process::id()));
+        std::fs::write(&p, bytes).map_err(|e| format!("temp image write failed: {e}"))?;
+        tmp_path = p.clone();
+        let _ = &tmp_path;
+        p
+    };
+
+    // Probe true aspect ratio first via ffprobe
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=s=x:p=0",
+        ])
+        .arg(&path)
+        .output();
+
+    let (mut w, mut h) = (max_w.min(256), max_h.min(256));
+    if let Ok(out) = probe {
+        let s = String::from_utf8_lossy(&out.stdout);
+        let parts: Vec<&str> = s.trim().split('x').collect();
+        if parts.len() == 2 {
+            if let (Ok(pw), Ok(ph)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>()) {
+                if pw > 0 && ph > 0 {
+                    let scale = ((max_w as f32) / (pw as f32))
+                        .min((max_h as f32) / (ph as f32))
+                        .min(1.0);
+                    w = ((pw as f32 * scale).round() as usize).max(16);
+                    h = ((ph as f32 * scale).round() as usize).max(16);
+                }
+            }
+        }
+    }
+
+    let vf = format!("scale={w}:{h}");
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&path)
+        .args(["-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+        .output();
+
+    if disk_path.is_none() {
+        let _ = std::fs::remove_file(&path);
+    }
+
+    let out = out.map_err(|e| format!("ffmpeg image decode failed: {e}"))?;
+    if !out.status.success() || out.stdout.len() < w * h * 3 {
+        return Err("ffmpeg could not decode image".into());
+    }
+    Ok(RgbImage {
+        width: w,
+        height: h,
+        data: out.stdout[..w * h * 3].to_vec(),
+    })
+}
+
+/// Resizes an [`RgbImage`] to fit within `(max_w, max_h)` preserving aspect ratio.
+fn fit_image(img: &RgbImage, max_w: usize, max_h: usize) -> RgbImage {
+    if img.width <= max_w && img.height <= max_h {
+        return img.clone();
+    }
+    let scale = ((max_w as f32) / (img.width as f32)).min((max_h as f32) / (img.height as f32));
+    let nw = ((img.width as f32 * scale).round() as usize).max(1);
+    let nh = ((img.height as f32 * scale).round() as usize).max(1);
+    let mut out = vec![0u8; nw * nh * 3];
+    for y in 0..nh {
+        let sy = ((y as f32) / scale).min((img.height - 1) as f32) as usize;
+        for x in 0..nw {
+            let sx = ((x as f32) / scale).min((img.width - 1) as f32) as usize;
+            let s = (sy * img.width + sx) * 3;
+            let d = (y * nw + x) * 3;
+            out[d..d + 3].copy_from_slice(&img.data[s..s + 3]);
+        }
+    }
+    RgbImage {
+        width: nw,
+        height: nh,
+        data: out,
+    }
+}
+
+/// Decodes any audio file into mono 16 kHz `f32` PCM (`[-1.0, 1.0]`).
+///
+/// Uses pure-Rust WAV decoding first, falling back to `ffmpeg` for MP3/OGG/FLAC/M4A/OPUS.
+pub fn decode_audio(bytes: &[u8], disk_path: Option<&Path>) -> Result<Vec<f32>, String> {
+    if bytes.len() >= 44 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        if let Ok(pcm) = decode_wav(bytes) {
+            return Ok(pcm);
+        }
+    }
+    decode_audio_ffmpeg(bytes, disk_path)
+}
+
+/// Pure-Rust WAV decoder (PCM 8/16/24/32-bit int & 32-bit float -> mono 16 kHz).
+pub fn decode_wav(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("not a WAV file".into());
+    }
+    let mut pos = 12usize;
+    let mut audio_fmt = 1u16;
+    let mut channels = 1u16;
+    let mut sample_rate = AUDIO_SR;
+    let mut bits_per_sample = 16u16;
+    let mut pcm_data: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size =
+            u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
+                as usize;
+        pos += 8;
+        let end = pos.saturating_add(size).min(bytes.len());
+        match id {
+            b"fmt " if end - pos >= 16 => {
+                audio_fmt = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+                channels = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]).max(1);
+                sample_rate = u32::from_le_bytes([
+                    bytes[pos + 4],
+                    bytes[pos + 5],
+                    bytes[pos + 6],
+                    bytes[pos + 7],
+                ])
+                .max(1000);
+                bits_per_sample = u16::from_le_bytes([bytes[pos + 14], bytes[pos + 15]]);
+            }
+            b"data" => {
+                pcm_data = Some(&bytes[pos..end]);
+            }
+            _ => {}
+        }
+        pos = end + (size & 1);
+    }
+
+    let data = pcm_data.ok_or_else(|| "WAV missing data chunk".to_string())?;
+    let bytes_per_sample = (bits_per_sample / 8) as usize;
+    if bytes_per_sample == 0 {
+        return Err("invalid WAV bit depth".into());
+    }
+    let frame_size = bytes_per_sample * (channels as usize);
+    let num_frames = (data.len() / frame_size).min(sample_rate as usize * 1800); // cap 30 min
+    let mut mono = Vec::with_capacity(num_frames);
+
+    for f in 0..num_frames {
+        let mut acc = 0.0f32;
+        for c in 0..(channels as usize) {
+            let off = f * frame_size + c * bytes_per_sample;
+            let sample = match (audio_fmt, bits_per_sample) {
+                (1, 8) => ((data[off] as f32) - 128.0) / 128.0,
+                (1, 16) => i16::from_le_bytes([data[off], data[off + 1]]) as f32 / 32768.0,
+                (1, 24) => {
+                    let v = ((data[off] as i32)
+                        | ((data[off + 1] as i32) << 8)
+                        | ((data[off + 2] as i8 as i32) << 16)) as f32;
+                    v / 8_388_608.0
+                }
+                (1, 32) => {
+                    i32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+                        as f32
+                        / 2_147_483_648.0
+                }
+                (3, 32) => {
+                    f32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+                }
+                _ => return Err("unsupported WAV sample encoding".into()),
+            };
+            acc += sample;
+        }
+        mono.push((acc / (channels as f32)).clamp(-1.0, 1.0));
+    }
+
+    Ok(resample_linear(&mono, sample_rate, AUDIO_SR))
+}
+
+fn resample_linear(input: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
+    if src_sr == dst_sr || input.len() < 2 {
+        return input.to_vec();
+    }
+    let ratio = (src_sr as f64) / (dst_sr as f64);
+    let out_len = ((input.len() as f64) / ratio).floor() as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = (i as f64) * ratio;
+        let idx = (pos as usize).min(input.len() - 2);
+        let frac = (pos - idx as f64) as f32;
+        out.push(input[idx] * (1.0 - frac) + input[idx + 1] * frac);
+    }
+    out
+}
+
+fn decode_audio_ffmpeg(bytes: &[u8], disk_path: Option<&Path>) -> Result<Vec<f32>, String> {
+    let path = if let Some(p) = disk_path {
+        p.to_path_buf()
+    } else {
+        let p = std::env::temp_dir().join(format!("askme_aud_{}.bin", std::process::id()));
+        std::fs::write(&p, bytes).map_err(|e| format!("temp audio write failed: {e}"))?;
+        p
+    };
+
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&path)
+        .args([
+            "-t",
+            "1800",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .output();
+
+    if disk_path.is_none() {
+        let _ = std::fs::remove_file(&path);
+    }
+
+    let out = out.map_err(|e| format!("ffmpeg audio decode failed: {e}"))?;
+    if !out.status.success() || out.stdout.len() < 4 {
+        return Err("ffmpeg could not decode audio".into());
+    }
+    let samples = out
+        .stdout
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    Ok(samples)
+}
+
+/// Probes duration, dimensions, audio stream, and subtitle stream via `ffprobe`.
+pub fn probe_media(path: &Path) -> MediaProbe {
+    let mut probe = MediaProbe::default();
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:stream=codec_type,width,height",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(path)
+        .output();
+
+    if let Ok(out) = out {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("duration=") {
+                if let Ok(d) = v.trim().parse::<f32>() {
+                    if d.is_finite() && d > 0.0 {
+                        probe.duration_sec = d;
+                    }
+                }
+            } else if let Some(v) = line.strip_prefix("width=") {
+                if let Ok(w) = v.trim().parse::<usize>() {
+                    if w > 0 {
+                        probe.width = w;
+                    }
+                }
+            } else if let Some(v) = line.strip_prefix("height=") {
+                if let Ok(h) = v.trim().parse::<usize>() {
+                    if h > 0 {
+                        probe.height = h;
+                    }
+                }
+            } else if line.trim() == "codec_type=audio" {
+                probe.has_audio = true;
+            } else if line.trim() == "codec_type=subtitle" {
+                probe.has_subtitles = true;
+            }
+        }
+    }
+    probe
+}
+
+/// Extracts sampled video frames, synchronized mono 16 kHz audio, and optional
+/// embedded subtitles from a video file at edge-optimized resolution (`96 × 64`).
+pub fn extract_video(path: &Path) -> Result<ExtractedVideo, String> {
+    let mut probe = probe_media(path);
+    // Adaptive sampling rate keeps ingestion blazingly fast even for long videos:
+    // <= 120s: 1.0 fps (exact 1-second timestamp granularity!)
+    // <= 600s: 0.5 fps
+    // > 600s:  0.25 fps (capped at 1800s)
+    let fps: f32 = if probe.duration_sec <= 125.0 {
+        1.0
+    } else if probe.duration_sec <= 600.0 {
+        0.5
+    } else {
+        0.25
+    };
+    let fw = 96usize;
+    let fh = 64usize;
+    let vf = format!("fps={fps},scale={fw}:{fh}");
+
+    let v_out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-t",
+            "1800",
+            "-vf",
+            &vf,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ])
+        .output()
+        .map_err(|e| format!("ffmpeg video frame extraction failed: {e}"))?;
+
+    let frame_bytes = fw * fh * 3;
+    let mut frames = Vec::new();
+    if v_out.status.success() && v_out.stdout.len() >= frame_bytes {
+        for (idx, chunk) in v_out.stdout.chunks_exact(frame_bytes).enumerate() {
+            let t = (idx as f32) / fps;
+            frames.push((
+                t,
+                RgbImage {
+                    width: fw,
+                    height: fh,
+                    data: chunk.to_vec(),
+                },
+            ));
+        }
+    }
+    if frames.is_empty() {
+        return Err("no video frames decoded".into());
+    }
+    if probe.duration_sec <= 0.1 {
+        probe.duration_sec = (frames.len() as f32) / fps;
+    }
+
+    let audio_pcm = if probe.has_audio {
+        decode_audio_ffmpeg(&[], Some(path)).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let subtitles = if probe.has_subtitles {
+        extract_embedded_subtitles(path)
+    } else {
+        Vec::new()
+    };
+
+    Ok(ExtractedVideo {
+        probe,
+        frames,
+        audio_pcm,
+        subtitles,
+    })
+}
+
+/// Extracts a single crisp RGB video frame at timestamp `sec` for static fallback preview.
+pub fn extract_video_frame_at(path: &Path, sec: f32, max_w: usize, max_h: usize) -> Result<RgbImage, String> {
+    let ts = format!("{:.2}", sec.max(0.0));
+    let probe = probe_media(path);
+    let (pw, ph) = (probe.width.max(320), probe.height.max(180));
+    let scale = ((max_w as f32) / (pw as f32))
+        .min((max_h as f32) / (ph as f32))
+        .min(1.0);
+    let w = (((pw as f32 * scale).round() as usize).max(32)) & !1;
+    let h = (((ph as f32 * scale).round() as usize).max(32)) & !1;
+    let vf = format!("scale={w}:{h}");
+
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-ss", &ts, "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+        .output()
+        .map_err(|e| format!("ffmpeg frame grab failed: {e}"))?;
+    if !out.status.success() || out.stdout.len() < w * h * 3 {
+        return Err("could not decode video frame".into());
+    }
+    Ok(RgbImage {
+        width: w,
+        height: h,
+        data: out.stdout[..w * h * 3].to_vec(),
+    })
+}
+
+fn extract_embedded_subtitles(path: &Path) -> Vec<(f32, f32, String)> {
+    let Ok(out) = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:s:0", "-f", "srt", "pipe:1"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_srt(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_srt(srt: &str) -> Vec<(f32, f32, String)> {
+    let mut cues = Vec::new();
+    for block in srt.split("\n\n") {
+        let lines: Vec<&str> = block.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if lines.len() < 2 {
+            continue;
+        }
+        let Some(time_idx) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let parts: Vec<&str> = lines[time_idx].split("-->").collect();
+        if parts.len() != 2 {
+            continue;
+        }
+        if let (Some(s), Some(e)) = (parse_srt_ts(parts[0]), parse_srt_ts(parts[1])) {
+            let text = lines[time_idx + 1..].join(" ");
+            if !text.is_empty() {
+                cues.push((s, e, text));
+            }
+        }
+    }
+    cues
+}
+
+fn parse_srt_ts(s: &str) -> Option<f32> {
+    let clean = s.trim().replace(',', ".");
+    let p: Vec<&str> = clean.split(':').collect();
+    if p.len() != 3 {
+        return None;
+    }
+    let h: f32 = p[0].parse().ok()?;
+    let m: f32 = p[1].parse().ok()?;
+    let sec: f32 = p[2].parse().ok()?;
+    Some(h * 3600.0 + m * 60.0 + sec)
+}

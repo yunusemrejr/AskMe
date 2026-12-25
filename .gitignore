@@ -1,0 +1,6 @@
+/target
+Cargo.lock
+*.akm
+*.akm.tmp
+*.log
+.DS_Store
