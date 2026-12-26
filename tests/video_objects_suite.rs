@@ -1,5 +1,5 @@
 //! R1/R5/R6 verification suite: detector decoding contract, per-class NMS,
-//! letterboxed motion-gated video extraction, compact tracker, AKM2 semantics
+//! letterboxed motion-gated video extraction, compact tracker, AKM3 semantics
 //! and object-bound search queries.
 
 use std::process::Command;
@@ -27,8 +27,7 @@ fn identity_lb() -> askme::ml::detect::Letterbox {
 }
 
 /// Encodes one FCOS anchor target into raw AMW head outputs at `scale_idx`.
-fn place_target(
-    outputs: &mut [(Vec<f32>, Vec<f32>, Vec<f32>)],
+struct AnchorTarget {
     scale_idx: usize,
     gx: usize,
     gy: usize,
@@ -36,13 +35,15 @@ fn place_target(
     cls_logit: f32,
     ctr_logit: f32,
     bbox_ltrb: [f32; 4],
-) {
-    let grid = DETECT_GRIDS[scale_idx];
-    let cell_i = gy * grid + gx;
-    let (cls, bx, ctr) = &mut outputs[scale_idx];
-    cls[cell_i * DETECT_CLASSES + class_id] = cls_logit;
-    ctr[cell_i] = ctr_logit;
-    bx[cell_i * 4..cell_i * 4 + 4].copy_from_slice(&bbox_ltrb);
+}
+
+fn place_target(outputs: &mut [(Vec<f32>, Vec<f32>, Vec<f32>)], t: AnchorTarget) {
+    let grid = DETECT_GRIDS[t.scale_idx];
+    let cell_i = t.gy * grid + t.gx;
+    let (cls, bx, ctr) = &mut outputs[t.scale_idx];
+    cls[cell_i * DETECT_CLASSES + t.class_id] = t.cls_logit;
+    ctr[cell_i] = t.ctr_logit;
+    bx[cell_i * 4..cell_i * 4 + 4].copy_from_slice(&t.bbox_ltrb);
 }
 
 fn empty_head_outputs() -> Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> {
@@ -81,10 +82,19 @@ fn detector_decode_per_class_nms_iou_label_multi_object_fixture() {
     let gt = [0.2f32, 0.2, 0.6, 0.7];
     let mut outputs = empty_head_outputs();
     // gx=8 (center 8.5/20=0.425), gy=9 (center 9.5/20=0.475) — inside gt.
-    place_target(&mut outputs, 0, 8, 9, 0, 6.0, 6.0, encode_box_on_stride8(8, 9, gt)); // person
-    place_target(&mut outputs, 0, 9, 9, 2, 5.0, 5.0, encode_box_on_stride8(9, 9, gt)); // car same box
+    place_target(&mut outputs, AnchorTarget {
+        scale_idx: 0, gx: 8, gy: 9, class_id: 0, cls_logit: 6.0, ctr_logit: 6.0,
+        bbox_ltrb: encode_box_on_stride8(8, 9, gt),
+    }); // person
+    place_target(&mut outputs, AnchorTarget {
+        scale_idx: 0, gx: 9, gy: 9, class_id: 2, cls_logit: 5.0, ctr_logit: 5.0,
+        bbox_ltrb: encode_box_on_stride8(9, 9, gt),
+    }); // car same box
     let dup_box = [0.21f32, 0.21, 0.61, 0.71];
-    place_target(&mut outputs, 0, 8, 8, 0, 3.0, 3.0, encode_box_on_stride8(8, 8, dup_box)); // dup person
+    place_target(&mut outputs, AnchorTarget {
+        scale_idx: 0, gx: 8, gy: 8, class_id: 0, cls_logit: 3.0, ctr_logit: 3.0,
+        bbox_ltrb: encode_box_on_stride8(8, 8, dup_box),
+    }); // dup person
 
     let dets = decode_outputs(&outputs, identity_lb(), 0.25, 0.5, 20);
     let person: Vec<_> = dets.iter().filter(|d| d.class_id == 0).collect();
@@ -207,11 +217,15 @@ fn video_extract_letterboxed_motion_gated_and_bounded() {
         let gap = w[1].t - w[0].t;
         assert!(gap <= 0.5 + 1e-3, "max gap while moving exceeded 0.5s: {gap}");
     }
-    // Luma diff helper sanity: different frames > identical frames.
+    // Luma diff helper sanity: identical frames are 0, moving frames differ strictly.
     let a = &mov.frames[0].image;
-    let b = &mov.frames.get(1).map(|f| &f.image).unwrap_or(a);
     assert_eq!(frame_luma_diff(a, a), 0.0);
-    assert!(frame_luma_diff(a, b) >= 0.0);
+    let max_diff = mov
+        .frames
+        .windows(2)
+        .map(|w| frame_luma_diff(&w[0].image, &w[1].image))
+        .fold(0.0f32, f32::max);
+    assert!(max_diff > 0.01, "moving video consecutive frames must differ in luma: {max_diff}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -324,13 +338,13 @@ fn object_bound_search_same_object_attributes_negation_and_akm2_roundtrip() {
     let nb = neg.iter().find(|r| r.display_name == "b.mp4").map(|r| r.score).unwrap_or(0.0);
     assert!(nb > na + 0.03, "negated color must bind to car class: a(red car)={na} b(blue car)={nb}");
 
-    // AKM2 persistence round-trip preserves objects/tracks.
-    let dir = std::env::temp_dir().join(format!("askme_akm2_suite_{}", std::process::id()));
+    // AKM3 persistence round-trip preserves objects/tracks and regions.
+    let dir = std::env::temp_dir().join(format!("askme_akm3_suite_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("objects.akm");
     store::save_index(&index, &path).unwrap();
     let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(&bytes[..4], b"AKM2");
+    assert_eq!(&bytes[..4], b"AKM3");
     let loaded = store::load_index(&path).unwrap();
     assert_eq!(loaded.files[0].tracks.len(), 1);
     assert_eq!(loaded.chunks[0].objects.len(), 1);

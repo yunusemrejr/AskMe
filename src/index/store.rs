@@ -1,23 +1,34 @@
-//! Compact Binary Index Persistence (`AKM2` format, backwards-compatible with `AKM1`).
+//! Compact Binary Index Persistence (`AKM3` format, backwards-compatible with `AKM2` and `AKM1`).
 //!
 //! Serializes all indexed files, Int8 quantized 256-D embeddings (260 bytes/chunk),
-//! section text, timestamps, salient bounding boxes, and audio waveforms into a
-//! single tiny file under `~/.local/share/askme/index.akm` with zero serde/JSON
-//! overhead. Loads 10,000 chunks in under 15 ms.
+//! section text, timestamps, salient bounding boxes, tracked objects, localized
+//! `VisualRegion` descriptors (`PatchNet` 32 attrs), `visual_ref`, and audio
+//! waveforms with zero serde/JSON overhead.
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::index::{AskMeIndex, FileEntry, IndexedChunk};
+use crate::ml::patch_net::PATCH_ATTRS;
+use crate::ml::regions::VisualRegion;
 use crate::ml::tensor::{Int8Vec, EMBED_DIM};
 use crate::ml::Modality;
 use crate::objects::{DetectedObject, TrackSummary};
 
-const MAGIC: &[u8; 4] = b"AKM2";
-const VERSION: u32 = 2;
+const MAGIC: &[u8; 4] = b"AKM3";
+const VERSION: u32 = 3;
+const AKM2_MAGIC: &[u8; 4] = b"AKM2";
+const AKM2_VERSION: u32 = 2;
 const LEGACY_MAGIC: &[u8; 4] = b"AKM1";
 const LEGACY_VERSION: u32 = 1;
+
+const MAX_FILES: usize = 1_000_000;
+const MAX_CHUNKS: usize = 5_000_000;
+const MAX_TRACKS_PER_FILE: usize = 65_536;
+const MAX_OBJECTS_PER_CHUNK: usize = 1_024;
+const MAX_REGIONS_PER_CHUNK: usize = 256;
+const MAX_STR_BYTES: usize = 16 * 1024 * 1024;
 
 /// Returns the default user-level index storage path (`~/.local/share/askme/index.akm`).
 pub fn default_index_path() -> PathBuf {
@@ -101,19 +112,41 @@ pub fn save_index(index: &AskMeIndex, path: &Path) -> Result<(), String> {
             for &cl in &c.clusters {
                 write_u16(&mut w, cl)?;
             }
-            // AKM2: compact tracked object detections
+            // AKM3: compact tracked object detections with u32 count
             // (class u8, conf u8, box 4x u16, track u16, color u8, position u8 = 14 B).
-            write_u16(&mut w, c.objects.len().min(u16::MAX as usize) as u16)?;
-            for o in &c.objects {
+            write_u32(&mut w, c.objects.len().min(MAX_OBJECTS_PER_CHUNK) as u32)?;
+            for o in c.objects.iter().take(MAX_OBJECTS_PER_CHUNK) {
                 write_u8(&mut w, o.class_id)?;
                 write_u8(&mut w, (o.score.clamp(0.0, 1.0) * 255.0).round() as u8)?;
                 for &b in &o.bbox {
-                    let q = (b.clamp(0.0, 1.0) * 65535.0).round() as u16;
-                    write_u16(&mut w, q)?;
+                    let v = if b.is_finite() { b.clamp(0.0, 1.0) } else { 0.0 };
+                    write_u16(&mut w, (v * 65535.0).round() as u16)?;
                 }
                 write_u16(&mut w, o.track_id)?;
                 write_u8(&mut w, o.color)?;
                 write_u8(&mut w, o.position)?;
+            }
+            // AKM3: optional visual_ref string
+            match &c.visual_ref {
+                Some(vr) => {
+                    write_u8(&mut w, 1)?;
+                    write_str(&mut w, vr)?;
+                }
+                None => write_u8(&mut w, 0)?,
+            }
+            // AKM3: localized VisualRegion descriptors with u32 count
+            write_u32(&mut w, c.regions.len().min(MAX_REGIONS_PER_CHUNK) as u32)?;
+            for reg in c.regions.iter().take(MAX_REGIONS_PER_CHUNK) {
+                for &b in &reg.bbox {
+                    let v = if b.is_finite() { b.clamp(0.0, 1.0) } else { 0.0 };
+                    write_u16(&mut w, (v * 65535.0).round() as u16)?;
+                }
+                w.write_all(&reg.attrs).map_err(io_err)?;
+                write_u8(&mut w, reg.color)?;
+                write_u8(&mut w, reg.position)?;
+                write_u8(&mut w, reg.class_id)?;
+                write_u8(&mut w, reg.confidence)?;
+                write_str(&mut w, &reg.label)?;
             }
         }
         w.flush().map_err(io_err)?;
@@ -129,24 +162,26 @@ pub fn load_index(path: &Path) -> Result<AskMeIndex, String> {
 
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic).map_err(io_err)?;
-    let legacy = if &magic == MAGIC {
-        false
-    } else if &magic == LEGACY_MAGIC {
-        true
-    } else {
-        return Err("invalid index magic header".into());
-    };
     let ver = read_u32(&mut r)?;
-    if !(legacy && ver == LEGACY_VERSION) && !(!legacy && ver == VERSION) {
-        return Err(format!("unsupported index version {ver}"));
-    }
+    let format_ver: u32 = if &magic == MAGIC && ver == VERSION {
+        3
+    } else if &magic == AKM2_MAGIC && ver == AKM2_VERSION {
+        2
+    } else if &magic == LEGACY_MAGIC && ver == LEGACY_VERSION {
+        1
+    } else {
+        return Err(format!("invalid or unsupported index format {:?} v{ver}", magic));
+    };
 
     let num_files = read_u32(&mut r)? as usize;
     let num_chunks = read_u32(&mut r)? as usize;
+    if num_files > MAX_FILES || num_chunks > MAX_CHUNKS {
+        return Err(format!("index exceeds safety limits ({num_files} files, {num_chunks} chunks)"));
+    }
 
     let mut index = AskMeIndex::new();
-    index.files.reserve(num_files);
-    index.chunks.reserve(num_chunks);
+    index.files.reserve(num_files.min(4096));
+    index.chunks.reserve(num_chunks.min(16_384));
 
     for id in 0..num_files {
         let display_name = read_str(&mut r)?;
@@ -161,22 +196,34 @@ pub fn load_index(path: &Path) -> Result<AskMeIndex, String> {
         let file_size = read_u64(&mut r)?;
         let mtime = read_u64(&mut r)?;
         let content_hash = read_u64(&mut r)?;
-        let duration_sec = read_f32(&mut r)?;
+        let duration_sec = read_finite_f32(&mut r, "duration_sec")?;
+        if duration_sec < 0.0 {
+            return Err("negative duration_sec in index".into());
+        }
         let wf_len = (read_u32(&mut r)? as usize).min(1024);
         let mut waveform = vec![0u8; wf_len];
         r.read_exact(&mut waveform).map_err(io_err)?;
         let mut tracks = Vec::new();
-        if !legacy {
-            let tr_cnt = (read_u32(&mut r)? as usize).min(4096);
-            tracks.reserve(tr_cnt);
+        if format_ver >= 2 {
+            let tr_cnt = read_u32(&mut r)? as usize;
+            if tr_cnt > MAX_TRACKS_PER_FILE {
+                return Err(format!("track count {tr_cnt} exceeds cap"));
+            }
+            tracks.reserve(tr_cnt.min(1024));
             for _ in 0..tr_cnt {
+                let track_id = read_u16(&mut r)?;
+                let class_id = read_u8(&mut r)?;
+                let first_sec = read_finite_f32(&mut r, "track.first_sec")?;
+                let last_sec = read_finite_f32(&mut r, "track.last_sec")?;
+                let hits = read_u16(&mut r)?;
+                let max_score = read_finite_f32(&mut r, "track.max_score")?.clamp(0.0, 1.0);
                 tracks.push(TrackSummary {
-                    track_id: read_u16(&mut r)?,
-                    class_id: read_u8(&mut r)?,
-                    first_sec: read_f32(&mut r)?,
-                    last_sec: read_f32(&mut r)?,
-                    hits: read_u16(&mut r)?,
-                    max_score: read_f32(&mut r)?,
+                    track_id,
+                    class_id,
+                    first_sec,
+                    last_sec,
+                    hits,
+                    max_score,
                 });
             }
         }
@@ -198,22 +245,25 @@ pub fn load_index(path: &Path) -> Result<AskMeIndex, String> {
 
     for id in 0..num_chunks {
         let file_id = read_u32(&mut r)? as usize;
+        if file_id >= num_files {
+            return Err(format!("chunk {id} has out-of-range file_id {file_id} >= {num_files}"));
+        }
         let modality = Modality::from_u8(read_u8(&mut r)?);
         let location = read_str(&mut r)?;
         let text = read_str(&mut r)?;
-        let start_sec = read_f32(&mut r)?;
-        let end_sec = read_f32(&mut r)?;
+        let start_sec = read_finite_f32(&mut r, "chunk.start_sec")?;
+        let end_sec = read_finite_f32(&mut r, "chunk.end_sec")?;
         let mut salient_box = [0.0f32; 4];
         for b in &mut salient_box {
-            *b = read_f32(&mut r)?;
+            *b = read_finite_f32(&mut r, "chunk.salient_box")?.clamp(0.0, 1.0);
         }
-        let scale = read_f32(&mut r)?;
+        let scale = read_finite_f32(&mut r, "embedding.scale")?;
         let mut raw_u8 = [0u8; EMBED_DIM];
         r.read_exact(&mut raw_u8).map_err(io_err)?;
         let data = raw_u8.map(|b| b as i8);
 
         let stem_cnt = (read_u32(&mut r)? as usize).min(4096);
-        let mut stems = Vec::with_capacity(stem_cnt);
+        let mut stems = Vec::with_capacity(stem_cnt.min(512));
         for _ in 0..stem_cnt {
             stems.push(read_str(&mut r)?);
         }
@@ -223,8 +273,15 @@ pub fn load_index(path: &Path) -> Result<AskMeIndex, String> {
             clusters.push(read_u16(&mut r)?);
         }
         let mut objects = Vec::new();
-        if !legacy {
-            let obj_cnt = read_u16(&mut r)? as usize;
+        if format_ver >= 2 {
+            let obj_cnt = if format_ver >= 3 {
+                read_u32(&mut r)? as usize
+            } else {
+                read_u16(&mut r)? as usize
+            };
+            if obj_cnt > MAX_OBJECTS_PER_CHUNK {
+                return Err(format!("object count {obj_cnt} exceeds cap"));
+            }
             objects.reserve(obj_cnt);
             for _ in 0..obj_cnt {
                 let class_id = read_u8(&mut r)?;
@@ -246,6 +303,41 @@ pub fn load_index(path: &Path) -> Result<AskMeIndex, String> {
                 });
             }
         }
+        let mut visual_ref = None;
+        let mut regions = Vec::new();
+        if format_ver >= 3 {
+            let has_vr = read_u8(&mut r)? != 0;
+            if has_vr {
+                visual_ref = Some(read_str(&mut r)?);
+            }
+            let reg_cnt = read_u32(&mut r)? as usize;
+            if reg_cnt > MAX_REGIONS_PER_CHUNK {
+                return Err(format!("region count {reg_cnt} exceeds cap"));
+            }
+            regions.reserve(reg_cnt);
+            for _ in 0..reg_cnt {
+                let mut bbox = [0.0f32; 4];
+                for b in &mut bbox {
+                    *b = (read_u16(&mut r)? as f32) / 65535.0;
+                }
+                let mut attrs = [0u8; PATCH_ATTRS];
+                r.read_exact(&mut attrs).map_err(io_err)?;
+                let color = read_u8(&mut r)?;
+                let position = read_u8(&mut r)?;
+                let class_id = read_u8(&mut r)?;
+                let confidence = read_u8(&mut r)?;
+                let label = read_str(&mut r)?;
+                regions.push(VisualRegion {
+                    bbox,
+                    attrs,
+                    color,
+                    position,
+                    class_id,
+                    confidence,
+                    label,
+                });
+            }
+        }
 
         index.chunks.push(IndexedChunk {
             id,
@@ -257,6 +349,8 @@ pub fn load_index(path: &Path) -> Result<AskMeIndex, String> {
             end_sec,
             salient_box,
             objects,
+            regions,
+            visual_ref,
             embedding: Int8Vec { data, scale },
             stems,
             clusters,
@@ -312,13 +406,20 @@ fn read_u64<R: Read>(r: &mut R) -> Result<u64, String> {
     r.read_exact(&mut b).map_err(io_err)?;
     Ok(u64::from_le_bytes(b))
 }
-fn read_f32<R: Read>(r: &mut R) -> Result<f32, String> {
+fn read_finite_f32<R: Read>(r: &mut R, field: &str) -> Result<f32, String> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b).map_err(io_err)?;
-    Ok(f32::from_le_bytes(b))
+    let v = f32::from_le_bytes(b);
+    if !v.is_finite() {
+        return Err(format!("non-finite float in index field {field}"));
+    }
+    Ok(v)
 }
 fn read_str<R: Read>(r: &mut R) -> Result<String, String> {
-    let len = (read_u32(r)? as usize).min(16 * 1024 * 1024);
+    let len = read_u32(r)? as usize;
+    if len > MAX_STR_BYTES {
+        return Err(format!("string length {len} exceeds safety cap"));
+    }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf).map_err(io_err)?;
     Ok(String::from_utf8_lossy(&buf).to_string())
@@ -372,6 +473,21 @@ mod tests {
                 color: 0,
                 position: 1,
             }],
+            regions: vec![VisualRegion {
+                bbox: [0.2, 0.1, 0.4, 0.3],
+                attrs: {
+                    let mut a = [0u8; PATCH_ATTRS];
+                    a[0] = 240;
+                    a[10] = 220;
+                    a
+                },
+                color: 8,
+                position: 1,
+                class_id: 255,
+                confidence: 210,
+                label: "metallic foil icon".into(),
+            }],
+            visual_ref: Some("video_time:1.00".into()),
             embedding: Int8Vec {
                 data: [3i8; EMBED_DIM],
                 scale: 0.01,
@@ -383,14 +499,14 @@ mod tests {
     }
 
     #[test]
-    fn akm2_roundtrip_preserves_tracks_and_quantized_objects() {
+    fn akm3_roundtrip_preserves_tracks_objects_regions_and_visual_ref() {
         let idx = sample_index();
         let dir = std::env::temp_dir().join(format!("askme_store_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("idx.akm");
         save_index(&idx, &path).unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(&bytes[..4], b"AKM2");
+        assert_eq!(&bytes[..4], b"AKM3");
         let loaded = load_index(&path).unwrap();
         assert_eq!(loaded.files.len(), 1);
         assert_eq!(loaded.files[0].tracks.len(), 1);
@@ -405,6 +521,64 @@ mod tests {
         assert!((o.score - 0.876).abs() < 0.01);
         assert!((o.bbox[2] - 0.5).abs() < 1e-3);
         assert!((o.bbox[3] - 0.7).abs() < 1e-3);
+        assert_eq!(loaded.chunks[0].visual_ref.as_deref(), Some("video_time:1.00"));
+        assert_eq!(loaded.chunks[0].regions.len(), 1);
+        let reg = &loaded.chunks[0].regions[0];
+        assert_eq!(reg.attrs[0], 240);
+        assert_eq!(reg.attrs[10], 220);
+        assert_eq!(reg.label, "metallic foil icon");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_akm2_file_loads_cleanly() {
+        let dir = std::env::temp_dir().join(format!("askme_store_akm2_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy2.akm");
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(b"AKM2").unwrap();
+            f.write_all(&2u32.to_le_bytes()).unwrap();
+            f.write_all(&1u32.to_le_bytes()).unwrap(); // files
+            f.write_all(&1u32.to_le_bytes()).unwrap(); // chunks
+            let s = b"v2.mp4";
+            f.write_all(&(s.len() as u32).to_le_bytes()).unwrap();
+            f.write_all(s).unwrap();
+            let sp = b"/tmp/v2.mp4";
+            f.write_all(&(sp.len() as u32).to_le_bytes()).unwrap();
+            f.write_all(sp).unwrap();
+            f.write_all(&[0u8, 5u8]).unwrap(); // no member, Video
+            f.write_all(&10u64.to_le_bytes()).unwrap();
+            f.write_all(&20u64.to_le_bytes()).unwrap();
+            f.write_all(&30u64.to_le_bytes()).unwrap();
+            f.write_all(&5.0f32.to_le_bytes()).unwrap();
+            f.write_all(&0u32.to_le_bytes()).unwrap(); // waveform
+            f.write_all(&0u32.to_le_bytes()).unwrap(); // tracks
+            // chunk
+            f.write_all(&0u32.to_le_bytes()).unwrap(); // file_id
+            f.write_all(&[5u8]).unwrap(); // Video
+            let loc = b"00:01";
+            f.write_all(&(loc.len() as u32).to_le_bytes()).unwrap();
+            f.write_all(loc).unwrap();
+            let txt = b"clip";
+            f.write_all(&(txt.len() as u32).to_le_bytes()).unwrap();
+            f.write_all(txt).unwrap();
+            f.write_all(&1.0f32.to_le_bytes()).unwrap();
+            f.write_all(&2.0f32.to_le_bytes()).unwrap();
+            for _ in 0..4 {
+                f.write_all(&0.0f32.to_le_bytes()).unwrap();
+            }
+            f.write_all(&0.01f32.to_le_bytes()).unwrap();
+            f.write_all(&[0u8; EMBED_DIM]).unwrap();
+            f.write_all(&0u32.to_le_bytes()).unwrap();
+            f.write_all(&0u32.to_le_bytes()).unwrap();
+            f.write_all(&0u16.to_le_bytes()).unwrap(); // u16 object count in AKM2
+        }
+        let loaded = load_index(&path).unwrap();
+        assert_eq!(loaded.files.len(), 1);
+        assert_eq!(loaded.chunks.len(), 1);
+        assert!(loaded.chunks[0].regions.is_empty());
+        assert!(loaded.chunks[0].visual_ref.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

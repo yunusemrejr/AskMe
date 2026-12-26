@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import struct
 
 import numpy as np
@@ -72,7 +73,8 @@ def quantize_tensor(name: str, conv: torch.nn.Conv2d, bn=None):
 
 
 def write_amw(path: str, tensors: list[dict], input_size=INPUT_SIZE, classes=CLASS_NAMES):
-    with open(path, "wb") as f:
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
         f.write(b"AMW1")
         f.write(struct.pack("<IIII", 1, input_size, len(classes), len(STRIDES)))
         f.write(struct.pack(f"<{len(STRIDES)}I", *STRIDES))
@@ -90,13 +92,17 @@ def write_amw(path: str, tensors: list[dict], input_size=INPUT_SIZE, classes=CLA
             f.write(t["scales"].astype("<f4").tobytes())
             f.write(t["bias"].astype("<f4").tobytes())
             f.write(t["q"].astype(np.int8).tobytes())
-    h = hashlib.sha256(open(path, "rb").read()).hexdigest()
+    os.replace(tmp, path)
+    with open(path, "rb") as rf:
+        h = hashlib.sha256(rf.read()).hexdigest()
     return h
 
 
-def export_checkpoint(checkpoint: str, out_path: str, metrics_path: str | None = None):
+def export_checkpoint(checkpoint: str, out_path: str, metrics_path: str | None = None, balanced: int | None = None):
     model = AskMeTinyDet()
     sd = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if isinstance(sd, dict) and "model" in sd:
+        sd = sd["model"]
     model.load_state_dict(sd)
     model.eval()
 
@@ -129,6 +135,22 @@ def export_checkpoint(checkpoint: str, out_path: str, metrics_path: str | None =
             metrics = json.load(open(metrics_path))
         except Exception:
             metrics = None
+    is_balanced = (
+        bool(balanced)
+        if balanced is not None
+        else (bool(metrics["balanced"]) if metrics and "balanced" in metrics else True)
+    )
+    sampling_desc = (
+        metrics["sampling"]
+        if metrics and "sampling" in metrics
+        else (
+            "class-balanced inverse-sqrt image sampling (--balanced=1)"
+            if is_balanced
+            else "uniform images (no class-balanced oversampling, --balanced=0)"
+        )
+    )
+    train_images = int(metrics.get("train_images", 20000)) if metrics else 20000
+    val_images = int(metrics.get("val_images", 600)) if metrics else 600
     meta = {
         "format": "AMW1",
         "model": "AskMe-TinyDet-v4 (DSConv-FPN-FCOS)",
@@ -151,11 +173,11 @@ def export_checkpoint(checkpoint: str, out_path: str, metrics_path: str | None =
                 "source": "https://cocodataset.org/ (train2017 + val2017)",
                 "annotations_license": "CC BY 4.0",
                 "images_license": "Flickr per-image licenses as listed by COCO",
-                "train_images": 20000,
-                "val_images": 600,
+                "train_images": train_images,
+                "val_images": val_images,
                 "classes": CLASS_NAMES,
                 "selection_seed": {"train": 1701, "val": 1702},
-                "sampling": "uniform images (no class-balanced oversampling)",
+                "sampling": sampling_desc,
                 "augmentation": "random zoom-in crop/translation, horizontal/vertical flip, brightness/contrast, desaturation, cutout",
                 "cache_sha256": "not-shipped; dev-only cache built from COCO downloads",
             },
@@ -163,8 +185,10 @@ def export_checkpoint(checkpoint: str, out_path: str, metrics_path: str | None =
         },
         "provenance": "All weights trained from random initialization by tools/detector/train.py; no downloaded or distilled pretrained weights were used.",
     }
-    with open(out_path + ".json", "w") as f:
+    tmp_json = out_path + ".json.tmp"
+    with open(tmp_json, "w") as f:
         json.dump(meta, f, indent=2)
+    os.replace(tmp_json, out_path + ".json")
     print(json.dumps(meta, indent=2))
     return meta
 
@@ -174,5 +198,6 @@ if __name__ == "__main__":
     ap.add_argument("--checkpoint", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--metrics", default=None)
+    ap.add_argument("--balanced", type=int, default=None, help="override balanced sampling metadata (0 or 1)")
     args = ap.parse_args()
-    export_checkpoint(args.checkpoint, args.out, args.metrics)
+    export_checkpoint(args.checkpoint, args.out, args.metrics, balanced=args.balanced)

@@ -192,11 +192,19 @@ impl ConvLayer {
         }
         let mut scales = Vec::with_capacity(out_c);
         for _ in 0..out_c {
-            scales.push(r.f32()?);
+            let s = r.f32()?;
+            if !s.is_finite() || s < 0.0 {
+                return Err(format!("AMW1 invalid non-finite or negative scale in {name}"));
+            }
+            scales.push(s);
         }
         let mut bias = Vec::with_capacity(out_c);
         for _ in 0..out_c {
-            bias.push(r.f32()?);
+            let b = r.f32()?;
+            if !b.is_finite() {
+                return Err(format!("AMW1 invalid non-finite bias in {name}"));
+            }
+            bias.push(b);
         }
         let count = out_c * (in_c / group) * k * k;
         let qbytes = r.take(count)?;
@@ -251,9 +259,9 @@ impl ModelWeights {
         if num_tensors > 128 {
             return Err("AMW1 implausible tensor count".into());
         }
-        for i in 0..num_classes {
+        for (i, &expected) in DETECT_CLASS_NAMES.iter().enumerate().take(num_classes) {
             let name = r.string()?;
-            if name != DETECT_CLASS_NAMES[i] {
+            if name != expected {
                 return Err(format!("AMW1 class {i} mismatch: {name}"));
             }
         }
@@ -370,6 +378,38 @@ fn conv_forward(input: &Fm, layer: &ConvLayer, residual: Option<&Fm>, relu6: boo
     let in_data = &input.data;
     let w = &layer.weights;
     let b = &layer.bias;
+
+    // Fast SIMD dispatch for pointwise 1x1 (stride 1) and depthwise 3x3 convolutions.
+    if layer.group == 1 && k == 1 && s == 1 {
+        let res_slice = residual.map(|r| r.data.as_slice());
+        crate::ml::simd::conv1x1_nhwc(in_data, w, b, res_slice, &mut out, ih * iw, ic, oc, relu6);
+        return Fm::new(oh, ow, oc, out);
+    }
+    if layer.group == oc && k == 3 {
+        let has_res = residual.is_some();
+        crate::ml::simd::conv_dw3x3_nhwc(
+            in_data,
+            w,
+            b,
+            &mut out,
+            ih,
+            iw,
+            oc,
+            s,
+            relu6 && !has_res,
+        );
+        if let Some(res) = residual {
+            for (o, &r) in out.iter_mut().zip(res.data.iter()) {
+                *o += r;
+            }
+            if relu6 {
+                for o in out.iter_mut() {
+                    *o = o.clamp(0.0, 6.0);
+                }
+            }
+        }
+        return Fm::new(oh, ow, oc, out);
+    }
 
     if layer.group == 1 {
         for oy in 0..oh {
@@ -765,8 +805,7 @@ mod tests {
     #[test]
     fn decode_keeps_overlapping_different_classes() {
         let mut outputs = Vec::new();
-        for si in 0..3 {
-            let grid = DETECT_GRIDS[si];
+        for &grid in &DETECT_GRIDS {
             outputs.push((
                 vec![-10.0f32; grid * grid * DETECT_CLASSES],
                 vec![0.0f32; grid * grid * 4],
@@ -776,7 +815,7 @@ mod tests {
         let g = 20usize;
         // Two nearly identical boxes at the same cell: class 0 and class 2.
         let cell_i = 5 * g + 5;
-        outputs[0].0[cell_i * DETECT_CLASSES + 0] = 4.0;
+        outputs[0].0[cell_i * DETECT_CLASSES] = 4.0;
         outputs[0].0[cell_i * DETECT_CLASSES + 2] = 4.0;
         outputs[0].2[cell_i] = 4.0;
         outputs[0].1[cell_i * 4..cell_i * 4 + 4].copy_from_slice(&[1.0, 2.0, 1.0, 2.0]);
@@ -789,8 +828,7 @@ mod tests {
     #[test]
     fn decode_suppresses_same_class_duplicates_and_honors_topk() {
         let mut outputs = Vec::new();
-        for si in 0..3 {
-            let grid = DETECT_GRIDS[si];
+        for &grid in &DETECT_GRIDS {
             outputs.push((
                 vec![-10.0f32; grid * grid * DETECT_CLASSES],
                 vec![0.0f32; grid * grid * 4],
@@ -814,8 +852,7 @@ mod tests {
     #[test]
     fn decode_ignores_low_scores_and_invalid_boxes() {
         let mut outputs = Vec::new();
-        for si in 0..3 {
-            let grid = DETECT_GRIDS[si];
+        for &grid in &DETECT_GRIDS {
             outputs.push((
                 vec![-10.0f32; grid * grid * DETECT_CLASSES],
                 vec![0.0f32; grid * grid * 4],

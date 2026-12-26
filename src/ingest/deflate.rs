@@ -55,7 +55,24 @@ pub fn inflate_zlib(input: &[u8], max_output: usize) -> Result<Vec<u8>, String> 
     if offset >= input.len() {
         return Err("truncated zlib header".into());
     }
-    inflate_raw(&input[offset..], max_output)
+    let (out, consumed) = inflate_raw_with_consumed(&input[offset..], max_output)?;
+    let trailer_pos = offset + consumed;
+    if trailer_pos + 4 > input.len() {
+        return Err("truncated zlib adler32 trailer".into());
+    }
+    let expected_adler = u32::from_be_bytes([
+        input[trailer_pos],
+        input[trailer_pos + 1],
+        input[trailer_pos + 2],
+        input[trailer_pos + 3],
+    ]);
+    let actual_adler = adler32(&out);
+    if actual_adler != expected_adler {
+        return Err(format!(
+            "zlib adler32 checksum mismatch (got {actual_adler:#010x}, expected {expected_adler:#010x})"
+        ));
+    }
+    Ok(out)
 }
 
 /// Decompresses a GZIP-wrapped stream (RFC 1952) up to `max_output` bytes.
@@ -70,31 +87,79 @@ pub fn inflate_gzip(input: &[u8], max_output: usize) -> Result<Vec<u8>, String> 
             return Err("truncated gzip FEXTRA".into());
         }
         let xlen = u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
-        pos += 2 + xlen;
+        pos = pos
+            .checked_add(2)
+            .and_then(|p| p.checked_add(xlen))
+            .ok_or_else(|| "gzip FEXTRA overflow".to_string())?;
+        if pos > input.len() {
+            return Err("truncated gzip FEXTRA payload".into());
+        }
     }
     if (flg & 0x08) != 0 {
-        while pos < input.len() && input[pos] != 0 {
-            pos += 1;
-        }
-        pos += 1;
+        let nul = input[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| "unterminated gzip FNAME".to_string())?;
+        pos += nul + 1;
     }
     if (flg & 0x10) != 0 {
-        while pos < input.len() && input[pos] != 0 {
-            pos += 1;
-        }
-        pos += 1;
+        let nul = input[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| "unterminated gzip FCOMMENT".to_string())?;
+        pos += nul + 1;
     }
     if (flg & 0x02) != 0 {
+        if pos + 2 > input.len() {
+            return Err("truncated gzip FHCRC".into());
+        }
         pos += 2;
     }
-    if pos >= input.len() {
+    if pos + 8 > input.len() {
         return Err("truncated gzip stream".into());
     }
-    inflate_raw(&input[pos..], max_output)
+    let (out, consumed) = inflate_raw_with_consumed(&input[pos..], max_output)?;
+    let trailer_pos = pos + consumed;
+    if trailer_pos + 8 > input.len() {
+        return Err("truncated gzip CRC32/ISIZE trailer".into());
+    }
+    let expected_crc = u32::from_le_bytes([
+        input[trailer_pos],
+        input[trailer_pos + 1],
+        input[trailer_pos + 2],
+        input[trailer_pos + 3],
+    ]);
+    let expected_isize = u32::from_le_bytes([
+        input[trailer_pos + 4],
+        input[trailer_pos + 5],
+        input[trailer_pos + 6],
+        input[trailer_pos + 7],
+    ]);
+    let actual_crc = crc32(&out);
+    if actual_crc != expected_crc {
+        return Err(format!(
+            "gzip crc32 checksum mismatch (got {actual_crc:#010x}, expected {expected_crc:#010x})"
+        ));
+    }
+    let actual_isize = out.len() as u32;
+    if actual_isize != expected_isize {
+        return Err(format!(
+            "gzip isize mismatch (got {actual_isize}, expected {expected_isize})"
+        ));
+    }
+    Ok(out)
 }
 
 /// Decompresses a raw RFC 1951 DEFLATE stream up to `max_output` bytes.
 pub fn inflate_raw(input: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
+    inflate_raw_with_consumed(input, max_output).map(|(out, _)| out)
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE stream and returns `(bytes, consumed_input_bytes)`.
+pub(crate) fn inflate_raw_with_consumed(
+    input: &[u8],
+    max_output: usize,
+) -> Result<(Vec<u8>, usize), String> {
     let mut reader = BitReader::new(input);
     let mut out = Vec::new();
 
@@ -135,7 +200,7 @@ pub fn inflate_raw(input: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
         }
     }
 
-    Ok(out)
+    Ok((out, reader.bytes_consumed()))
 }
 
 struct BitReader<'a> {
@@ -183,6 +248,13 @@ impl<'a> BitReader<'a> {
         let drop = self.bit_cnt % 8;
         self.bit_buf >>= drop;
         self.bit_cnt -= drop;
+    }
+
+    fn bytes_consumed(&self) -> usize {
+        // Rewind any unread whole bytes still buffered in bit_buf; partial bits
+        // in the final deflate byte are padding and belong to the deflate stream.
+        let buffered_bytes = (self.bit_cnt / 8) as usize;
+        self.pos.saturating_sub(buffered_bytes)
     }
 
     fn read_u16_le(&mut self) -> Result<u16, String> {

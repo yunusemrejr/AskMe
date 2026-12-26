@@ -5,11 +5,11 @@
 //!
 //! 1. All four encoders (`TextHD-Net`, `ScatNet-2D`, `AudioScatNet-1D`,
 //!    `VideoFusion`) emit a 64-D grounded perceptual vector `p ∈ R^64`.
-//! 2. `CrossModalAligner` constructs a compact structured bank of 28 canonical
+//! 2. `CrossModalAligner` constructs a compact structured bank of 24 canonical
 //!    cross-modal concept archetypes (including compositional scenes such as
 //!    nocturnal aggressive birds, calm ocean sunsets, urgent sirens, human
 //!    speech, percussive explosions, urban architecture, forest wildlife,
-//!    melodic music, technical documents) and runs 40 epochs of symmetric
+//!    melodic music, technical documents) and runs 36 epochs of symmetric
 //!    **InfoNCE contrastive training** with AdamW in pure Rust (~2 ms startup).
 //! 3. The trained residual MLP maps noisy, modality-partial perceptual signals
 //!    (e.g., audio with strong `avian_chirp + harsh_aggressive` but missing

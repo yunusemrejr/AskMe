@@ -89,29 +89,11 @@ pub fn hash_project(seed: u64, salt: u64, dim: usize) -> (usize, f32) {
     (idx, sign)
 }
 
-/// Unrolled 8-wide dot product for SIMD auto-vectorization.
+/// Dot product dispatched to AskMe's SIMD kernel (`C-AVX2+FMA` when compiled, scalar fallback otherwise).
 #[inline]
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
-    let n = a.len().min(b.len());
-    let chunks = n / 8;
-    let mut acc = [0.0f32; 8];
-    for c in 0..chunks {
-        let base = c * 8;
-        acc[0] += a[base] * b[base];
-        acc[1] += a[base + 1] * b[base + 1];
-        acc[2] += a[base + 2] * b[base + 2];
-        acc[3] += a[base + 3] * b[base + 3];
-        acc[4] += a[base + 4] * b[base + 4];
-        acc[5] += a[base + 5] * b[base + 5];
-        acc[6] += a[base + 6] * b[base + 6];
-        acc[7] += a[base + 7] * b[base + 7];
-    }
-    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-    for i in (chunks * 8)..n {
-        sum += a[i] * b[i];
-    }
-    sum
+    crate::ml::simd::dot_f32(a, b)
 }
 
 /// Computes Euclidean L2 norm `||v||_2`.
@@ -249,45 +231,39 @@ impl Int8Vec {
     /// Fast dot product against an `f32` query slice over `[start..start+len]`.
     #[inline]
     pub fn dot_subspace(&self, query: &[f32], start: usize, len: usize) -> f32 {
-        if self.scale == 0.0 {
+        if self.scale == 0.0 || start >= EMBED_DIM || start >= query.len() {
             return 0.0;
         }
         let end = (start + len).min(EMBED_DIM).min(query.len());
-        let mut acc = [0.0f32; 8];
-        let mut i = start;
-        while i + 8 <= end {
-            acc[0] += (self.data[i] as f32) * query[i];
-            acc[1] += (self.data[i + 1] as f32) * query[i + 1];
-            acc[2] += (self.data[i + 2] as f32) * query[i + 2];
-            acc[3] += (self.data[i + 3] as f32) * query[i + 3];
-            acc[4] += (self.data[i + 4] as f32) * query[i + 4];
-            acc[5] += (self.data[i + 5] as f32) * query[i + 5];
-            acc[6] += (self.data[i + 6] as f32) * query[i + 6];
-            acc[7] += (self.data[i + 7] as f32) * query[i + 7];
-            i += 8;
-        }
-        let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-        while i < end {
-            sum += (self.data[i] as f32) * query[i];
-            i += 1;
-        }
-        sum * self.scale
+        crate::ml::simd::dot_i8_f32(&self.data[start..end], self.scale, &query[start..end])
     }
 
-    /// Full 256-D dot product against an `f32` query vector.
+    /// Full 256-D dot product against an `f32` query vector via SIMD.
     #[inline]
     pub fn dot_f32(&self, query: &[f32; EMBED_DIM]) -> f32 {
-        self.dot_subspace(query, 0, EMBED_DIM)
+        if self.scale == 0.0 {
+            return 0.0;
+        }
+        crate::ml::simd::dot_i8_f32(&self.data, self.scale, query)
     }
 
-    /// Pure-integer inner product with another [`Int8Vec`].
+    /// Pure-integer SIMD inner product with another [`Int8Vec`].
     #[inline]
     pub fn dot_i8(&self, other: &Int8Vec) -> f32 {
-        let mut acc = 0i32;
-        for i in 0..EMBED_DIM {
-            acc += (self.data[i] as i32) * (other.data[i] as i32);
+        crate::ml::simd::dot_i8_i8(&self.data, &other.data) as f32 * (self.scale * other.scale)
+    }
+
+    /// Packs the 256 sign bits (`self.data[i] >= 0`) into four `u64` words for
+    /// ultra-fast POPCNT Hamming-distance pre-filtering.
+    #[inline]
+    pub fn sign_bits(&self) -> [u64; 4] {
+        let mut bits = [0u64; 4];
+        for (i, &q) in self.data.iter().enumerate() {
+            if q >= 0 {
+                bits[i >> 6] |= 1u64 << (i & 63);
+            }
         }
-        (acc as f32) * self.scale * other.scale
+        bits
     }
 
     /// Extracts the dequantized 64-D perceptual subspace.
@@ -485,11 +461,12 @@ impl ResidualMlp {
             let mut dw2 = vec![0.0f32; self.l2.weight.len()];
             let mut db2 = vec![0.0f32; self.l2.bias.len()];
 
-            // Forward all anchors
+            // Forward all anchors matching `ResidualMlp::forward` (including RMSNorm)
             let mut h_pres = Vec::with_capacity(n);
             let mut hs = Vec::with_capacity(n);
-            let mut raw_outs = Vec::with_capacity(n);
-            let mut norms = Vec::with_capacity(n);
+            let mut raw_x = Vec::with_capacity(n);
+            let mut inv_rms_vec = Vec::with_capacity(n);
+            let mut rms_norms = Vec::with_capacity(n);
             let mut unit_outs = Vec::with_capacity(n);
 
             for anchor in anchors.iter().take(n) {
@@ -501,40 +478,92 @@ impl ResidualMlp {
                         *o = xi + 0.35 * *o;
                     }
                 }
-                let mut u = raw.clone();
-                let norm = l2_normalize_in_place(&mut u).max(1e-6);
+                let mean_sq = dot(&raw, &raw) / (d.max(1) as f32);
+                let inv_rms = 1.0 / (mean_sq + 1e-5).sqrt();
+                let mut normed: Vec<f32> = raw
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &v)| v * inv_rms * self.gain.get(k).copied().unwrap_or(1.0))
+                    .collect();
+                let norm = l2_normalize_in_place(&mut normed).max(1e-6);
                 h_pres.push(h_pre);
                 hs.push(h);
-                raw_outs.push(raw);
-                norms.push(norm);
-                unit_outs.push(u);
+                raw_x.push(raw);
+                inv_rms_vec.push(inv_rms);
+                rms_norms.push(norm);
+                unit_outs.push(normed);
             }
 
-            let mut total_loss = 0.0f32;
+            // Build similarity matrix S[i][j] = dot(u_i, t_j) / tau
+            let mut sim_mat = vec![0.0f32; n * n];
             for i in 0..n {
-                let mut logits = vec![0.0f32; n];
                 for j in 0..n {
-                    logits[j] = dot(&unit_outs[i], &norm_targets[j]) * inv_tau;
+                    sim_mat[i * n + j] = dot(&unit_outs[i], &norm_targets[j]) * inv_tau;
                 }
-                softmax_in_place(&mut logits);
-                total_loss += -(logits[i].max(1e-7)).ln();
+            }
 
-                // Gradient w.r.t. unit_outs[i]: sum_j (p_j - 1_{j=i}) * t_j / tau
+            // Row-wise softmax P (anchor -> target)
+            let mut p_mat = vec![0.0f32; n * n];
+            let mut loss_ab = 0.0f32;
+            for i in 0..n {
+                let row = &mut p_mat[i * n..(i + 1) * n];
+                row.copy_from_slice(&sim_mat[i * n..(i + 1) * n]);
+                softmax_in_place(row);
+                loss_ab += -(row[i].max(1e-7)).ln();
+            }
+
+            // Column-wise softmax Q (target -> anchor) for symmetric InfoNCE
+            let mut q_mat = vec![0.0f32; n * n];
+            let mut loss_ba = 0.0f32;
+            let mut col_buf = vec![0.0f32; n];
+            for j in 0..n {
+                for i in 0..n {
+                    col_buf[i] = sim_mat[i * n + j];
+                }
+                softmax_in_place(&mut col_buf);
+                for i in 0..n {
+                    q_mat[i * n + j] = col_buf[i];
+                }
+                loss_ba += -(col_buf[j].max(1e-7)).ln();
+            }
+
+            let inv_n = 1.0 / (n as f32);
+            let scale_branch = if self.l1.in_dim == d { 0.35 } else { 1.0 };
+
+            for i in 0..n {
+                // Gradient w.r.t. unit_outs[i] from 0.5 * (loss_ab + loss_ba)
                 let mut d_unit = vec![0.0f32; d];
                 for j in 0..n {
-                    let coeff = (logits[j] - if j == i { 1.0 } else { 0.0 }) * inv_tau / (n as f32);
+                    let target_indicator = if j == i { 1.0 } else { 0.0 };
+                    let g_ab = p_mat[i * n + j] - target_indicator;
+                    let g_ba = q_mat[i * n + j] - target_indicator;
+                    let coeff = 0.5 * (g_ab + g_ba) * inv_tau * inv_n;
                     for k in 0..d {
                         d_unit[k] += coeff * norm_targets[j][k];
                     }
                 }
 
-                // Backprop through L2 normalization: d_raw = (d_unit - (d_unit · u) * u) / norm
+                // Backprop through L2 normalization onto RMSNorm output y
                 let proj = dot(&d_unit, &unit_outs[i]);
-                let inv_norm = 1.0 / norms[i];
-                let scale_branch = if self.l1.in_dim == d { 0.35 } else { 1.0 };
+                let inv_norm = 1.0 / rms_norms[i];
+                let mut d_y = vec![0.0f32; d];
+                for k in 0..d {
+                    d_y[k] = (d_unit[k] - proj * unit_outs[i][k]) * inv_norm;
+                }
+
+                // Backprop through RMSNorm: y_k = x_k * inv_rms * gain_k
+                let inv_rms = inv_rms_vec[i];
+                let mut dg_dot_x = 0.0f32;
+                for k in 0..d {
+                    let g = self.gain.get(k).copied().unwrap_or(1.0);
+                    dg_dot_x += d_y[k] * g * raw_x[i][k];
+                }
+                let coeff_x = (inv_rms * inv_rms * inv_rms) * dg_dot_x / (d.max(1) as f32);
                 let mut d_l2_out = vec![0.0f32; d];
                 for k in 0..d {
-                    d_l2_out[k] = (d_unit[k] - proj * unit_outs[i][k]) * inv_norm * scale_branch;
+                    let g = self.gain.get(k).copied().unwrap_or(1.0);
+                    let d_raw_k = d_y[k] * g * inv_rms - raw_x[i][k] * coeff_x;
+                    d_l2_out[k] = d_raw_k * scale_branch;
                 }
 
                 let d_h = self.l2.backward(&hs[i], &d_l2_out, &mut dw2, &mut db2);
@@ -545,7 +574,7 @@ impl ResidualMlp {
                 let _ = self.l1.backward(&anchors[i], &d_h_pre, &mut dw1, &mut db1);
             }
 
-            last_loss = total_loss / (n as f32);
+            last_loss = 0.5 * (loss_ab + loss_ba) * inv_n;
             adamw_step(&mut self.l1.weight, &dw1, &mut m_w1, &mut v_w1, step, lr, 1e-3);
             adamw_step(&mut self.l1.bias, &db1, &mut m_b1, &mut v_b1, step, lr, 0.0);
             adamw_step(&mut self.l2.weight, &dw2, &mut m_w2, &mut v_w2, step, lr, 1e-3);

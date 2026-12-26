@@ -26,12 +26,41 @@ SIZE_THRESHOLDS = (30.0, 76.0)  # px at 160x160 -> assigned stride 8/16/32
 CENTER_RADIUS = 1.5             # center sampling radius in stride units
 
 
-def build_targets(boxes_list):
+def _grid_sizes_for(img_size: int) -> tuple[int, ...]:
+    if img_size <= 0 or img_size % max(STRIDES) != 0:
+        raise ValueError(f"img_size must be a positive multiple of {max(STRIDES)}, got {img_size}")
+    return tuple(img_size // s for s in STRIDES)
+
+
+def compute_sample_probs(boxes_list, n_items: int) -> tuple[np.ndarray, np.ndarray]:
+    """Two-pass class-balanced inverse-sqrt image sampling probabilities."""
+    cls_img_count = np.zeros(NUM_CLASSES, dtype=np.float64)
+    present_per_img: list[list[int]] = []
+    for i in range(n_items):
+        present = sorted({c for c, *_ in boxes_list[i]})
+        present_per_img.append(present)
+        for c in present:
+            cls_img_count[c] += 1.0
+    img_weight = np.zeros(n_items, dtype=np.float64)
+    for i, present in enumerate(present_per_img):
+        if present:
+            img_weight[i] = sum(1.0 / math.sqrt(max(1.0, cls_img_count[c])) for c in present)
+        else:
+            img_weight[i] = 0.05
+    total_w = img_weight.sum()
+    sample_prob = img_weight / total_w if total_w > 0 else np.full(n_items, 1.0 / max(1, n_items))
+    return sample_prob, cls_img_count
+
+
+def build_targets(boxes_list, img_size: int = INPUT_SIZE):
+    grid_sizes = _grid_sizes_for(img_size)
     B = len(boxes_list)
     cls_targets, box_targets, ctr_targets, pos_masks = [], [], [], []
     pos_total = 0
+    size_scale = img_size / float(INPUT_SIZE)
+    s_lo, s_hi = SIZE_THRESHOLDS[0] * size_scale, SIZE_THRESHOLDS[1] * size_scale
     for si, stride in enumerate(STRIDES):
-        gh = gw = GRID_SIZES[si]
+        gh = gw = grid_sizes[si]
         cls_t = np.zeros((B, NUM_CLASSES, gh, gw), dtype=np.float32)
         box_t = np.zeros((B, 4, gh, gw), dtype=np.float32)
         ctr_t = np.zeros((B, 1, gh, gw), dtype=np.float32)
@@ -39,21 +68,21 @@ def build_targets(boxes_list):
         for bi, boxes in enumerate(boxes_list):
             cell_owner = {}  # (gy, gx) -> (area, cid, ltrb)
             for cid, x0, y0, x1, y1 in boxes:
-                w_px = (x1 - x0) * INPUT_SIZE
-                h_px = (y1 - y0) * INPUT_SIZE
+                w_px = (x1 - x0) * img_size
+                h_px = (y1 - y0) * img_size
                 if w_px <= 0.5 or h_px <= 0.5:
                     continue
                 mx = max(w_px, h_px)
-                if mx <= SIZE_THRESHOLDS[0]:
+                if mx <= s_lo:
                     target_s = 0
-                elif mx <= SIZE_THRESHOLDS[1]:
+                elif mx <= s_hi:
                     target_s = 1
                 else:
                     target_s = 2
                 if target_s != si:
                     continue
-                x0_px, y0_px = x0 * INPUT_SIZE, y0 * INPUT_SIZE
-                x1_px, y1_px = x1 * INPUT_SIZE, y1 * INPUT_SIZE
+                x0_px, y0_px = x0 * img_size, y0 * img_size
+                x1_px, y1_px = x1 * img_size, y1 * img_size
                 cx_px = (x0_px + x1_px) * 0.5
                 cy_px = (y0_px + y1_px) * 0.5
                 cgx = min(max(int(cx_px / stride), 0), gw - 1)
@@ -144,7 +173,7 @@ def compute_loss(outputs, targets):
         if n == 0:
             continue
         b_idx, ys, xs = torch.nonzero(m, as_tuple=True)
-        gh, gw = GRID_SIZES[si], GRID_SIZES[si]
+        gh, gw = cls.shape[-2], cls.shape[-1]
         raw = box[b_idx, :, ys, xs]  # [n,4] raw ltrb
         ltrb = torch.exp(torch.clamp(raw, -5.0, 2.5))
         gx = xs.float()
@@ -218,12 +247,17 @@ def apply_zoom_aug(x, boxes_used, rng, p=0.75):
     return x, out_boxes
 
 
-def make_batch(imgs_np, boxes_list, idxs, augment=True, zoom_aug=True):
+def make_batch(imgs_np, boxes_list, idxs, augment=True, zoom_aug=True, img_size: int = INPUT_SIZE,
+               return_boxes: bool = False, rng=None):
+    _grid_sizes_for(img_size)
     arr = imgs_np[idxs].astype(np.float32) / 127.5 - 1.0
     x = torch.from_numpy(arr).permute(0, 3, 1, 2).contiguous()
+    if x.shape[-2] != img_size or x.shape[-1] != img_size:
+        x = F.interpolate(x, size=(img_size, img_size), mode="bilinear", align_corners=False)
     boxes_used = []
     if augment:
-        rng = np.random.default_rng()
+        if rng is None:
+            rng = np.random.default_rng()
         # Batched random zoom-in crop (implies random translation too). Sampling
         # random square windows makes the detector scale/translation robust, which
         # both helps small-object recall and makes crop/tile inference valid.
@@ -245,11 +279,15 @@ def make_batch(imgs_np, boxes_list, idxs, augment=True, zoom_aug=True):
                 x[bi] = ((x[bi] - mean) * contrast + mean) * gain + bias
                 if rng.random() < 0.15:
                     lum = x[bi].mean(0, keepdim=True)
-                    x[bi] = (0.35 * x[bi] + 0.65 * lum) * gray + bias
+                    x[bi] = (0.35 * x[bi] + 0.65 * lum) * gray
                 if rng.random() < 0.2:
                     # Random erasing / cutout: light regularizer for tiny detectors.
-                    eh = int(rng.integers(10, 34)); ew = int(rng.integers(10, 34))
-                    ey = int(rng.integers(0, INPUT_SIZE - eh)); ex = int(rng.integers(0, INPUT_SIZE - ew))
+                    eh_lo = max(1, int(round(10 * img_size / INPUT_SIZE)))
+                    eh_hi = max(eh_lo + 1, min(img_size, int(round(34 * img_size / INPUT_SIZE))))
+                    eh = int(rng.integers(eh_lo, eh_hi))
+                    ew = int(rng.integers(eh_lo, eh_hi))
+                    ey = int(rng.integers(0, max(1, img_size - eh)))
+                    ex = int(rng.integers(0, max(1, img_size - ew)))
                     x[bi, :, ey:ey + eh, ex:ex + ew] = float(rng.uniform(-0.2, 0.2))
                 boxes_used[bi] = bs
         else:
@@ -267,7 +305,10 @@ def make_batch(imgs_np, boxes_list, idxs, augment=True, zoom_aug=True):
         x = torch.clamp(x, -1.2, 1.2)
     else:
         boxes_used = [list(boxes_list[idx]) for idx in idxs]
-    return x, build_targets(boxes_used)
+    targets = build_targets(boxes_used, img_size=img_size)
+    if return_boxes:
+        return x, targets, boxes_used
+    return x, targets
 
 
 def iou_xyxy(a, b):
@@ -281,7 +322,9 @@ def iou_xyxy(a, b):
 
 @torch.no_grad()
 def evaluate_map(model, imgs_np, boxes_list, idxs, device, score_thr=0.05,
-                 iou_thr=0.5, nms_thr=0.45, batch_size=64, max_dets=50):
+                 iou_thr=0.5, nms_thr=0.45, batch_size=64, max_dets=50,
+                 img_size: int = INPUT_SIZE):
+    _grid_sizes_for(img_size)
     model.eval()
     per_cls_preds = [[] for _ in range(NUM_CLASSES)]
     per_cls_gts = [[] for _ in range(NUM_CLASSES)]
@@ -291,6 +334,8 @@ def evaluate_map(model, imgs_np, boxes_list, idxs, device, score_thr=0.05,
         batch_idx = idxs[start:start + batch_size]
         arr = imgs_np[batch_idx].astype(np.float32) / 127.5 - 1.0
         x = torch.from_numpy(arr).permute(0, 3, 1, 2).contiguous().to(device)
+        if x.shape[-2] != img_size or x.shape[-1] != img_size:
+            x = F.interpolate(x, size=(img_size, img_size), mode="bilinear", align_corners=False)
         outs = model(x)
         cls_l = [o[0].cpu() for o in outs]
         box_l = [o[1].cpu() for o in outs]
@@ -407,26 +452,60 @@ def evaluate_map(model, imgs_np, boxes_list, idxs, device, score_thr=0.05,
     }
 
 
+def save_checkpoint(path: str, model, opt, epoch: int, global_step: int, best_map: float, state_dict_only: bool = False):
+    tmp = path + ".tmp"
+    if state_dict_only:
+        torch.save(model.state_dict(), tmp)
+    else:
+        torch.save({
+            "model": model.state_dict(),
+            "optimizer": opt.state_dict(),
+            "epoch": epoch,
+            "global_step": global_step,
+            "best_map": best_map,
+        }, tmp)
+    os.replace(tmp, path)
+
+
+def load_resume(path: str, model, opt, device: str, reset_epoch: bool = False) -> tuple[int, int, float]:
+    ckpt = torch.load(path, map_location=device, weights_only=True)
+    if isinstance(ckpt, dict) and "model" in ckpt:
+        model.load_state_dict(ckpt["model"])
+        if not reset_epoch:
+            if "optimizer" in ckpt:
+                opt.load_state_dict(ckpt["optimizer"])
+            return int(ckpt.get("epoch", 0)) + 1, int(ckpt.get("global_step", 0)), float(ckpt.get("best_map", -1.0))
+        return 1, 0, -1.0
+    model.load_state_dict(ckpt)
+    return 1, 0, -1.0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="/tmp/askme-data")
+    ap.add_argument("--imgs", default=None, help="override cache image npy path")
+    ap.add_argument("--boxes", default=None, help="override cache boxes json path")
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--threads", type=int, default=6)
     ap.add_argument("--out", default="/tmp/askme-dev/checkpoints")
     ap.add_argument("--resume", default=None)
+    ap.add_argument("--fine-tune", action="store_true", help="when resuming, reset optimizer and epoch counter")
     ap.add_argument("--max-train", type=int, default=0)
     ap.add_argument("--eval-every", type=int, default=5)
     ap.add_argument("--img-size", type=int, default=INPUT_SIZE)
     ap.add_argument("--balanced", type=int, default=1)
+    ap.add_argument("--min-lr", type=float, default=1e-5)
+    ap.add_argument("--warmup-epochs", type=float, default=0.0, help="0 uses default min(2, max(1, epochs//10))")
     args = ap.parse_args()
+    _grid_sizes_for(args.img_size)
     torch.set_num_threads(args.threads)
     device = "cpu"
     os.makedirs(args.out, exist_ok=True)
 
-    imgs = np.load(f"{args.root}/cache160_imgs.npy", mmap_mode="r")
-    meta = json.load(open(f"{args.root}/cache160_boxes.json"))
+    imgs = np.load(args.imgs or f"{args.root}/cache160_imgs.npy", mmap_mode="r")
+    meta = json.load(open(args.boxes or f"{args.root}/cache160_boxes.json"))
     boxes = meta["boxes"]
     n_train = meta["train_count"]
     n_val = meta["val_count"]
@@ -434,37 +513,33 @@ def main():
     val_idx = list(range(n_train, n_train + n_val))
     if args.max_train > 0:
         train_idx = train_idx[:args.max_train]
-    # Class-balanced image sampling weights: rarer classes get more views.
-    cls_img_count = np.zeros(NUM_CLASSES, dtype=np.float64)
-    img_weight = np.zeros(n_train, dtype=np.float64)
-    for i in range(n_train):
-        present = sorted({c for c, *_ in boxes[i]})
-        for c in present:
-            cls_img_count[c] += 1.0
-        if present:
-            img_weight[i] = sum(1.0 / math.sqrt(max(1.0, cls_img_count[c])) for c in present)
-        else:
-            img_weight[i] = 0.05
-    if args.max_train > 0:
-        img_weight = img_weight[:args.max_train]
-    sample_prob = img_weight / img_weight.sum()
+    # Two-pass class-balanced image sampling weights: rarer classes get more views.
+    sample_prob, cls_img_count = compute_sample_probs(boxes, len(train_idx))
+    sampling_desc = (
+        "class-balanced inverse-sqrt image sampling (--balanced=1)"
+        if args.balanced
+        else "uniform images (no class-balanced oversampling, --balanced=0)"
+    )
     print("class image counts:", {CLASS_NAMES[i]: int(cls_img_count[i]) for i in range(NUM_CLASSES)}, flush=True)
-    print(f"dataset: {len(train_idx)} train, {len(val_idx)} val, classes={len(CLASS_NAMES)}", flush=True)
+    print(f"dataset: {len(train_idx)} train, {len(val_idx)} val, img_size={args.img_size}, sampling={sampling_desc}", flush=True)
 
     model = AskMeTinyDet().to(device)
     print(f"params: {count_params(model):,} (~{count_params(model)/1024:.1f} KB int8)", flush=True)
-    if args.resume:
-        sd = torch.load(args.resume, map_location=device, weights_only=True)
-        model.load_state_dict(sd)
-        print("resumed", args.resume, flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    start_epoch = 1
+    global_step = 0
+    best_map = -1.0
+    if args.resume:
+        start_epoch, global_step, best_map = load_resume(
+            args.resume, model, opt, device, reset_epoch=args.fine_tune
+        )
+        print(f"resumed {args.resume} (start_epoch={start_epoch}, global_step={global_step}, best_map={best_map:.4f})", flush=True)
     steps_per_epoch = math.ceil(len(train_idx) / args.batch)
     total_steps = steps_per_epoch * args.epochs
-    warmup_steps = steps_per_epoch * min(2, max(1, args.epochs // 10))
+    warmup_ep = args.warmup_epochs if args.warmup_epochs > 0 else min(2, max(1, args.epochs // 10))
+    warmup_steps = int(round(steps_per_epoch * warmup_ep))
 
-    best_map = -1.0
-    global_step = 0
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(start_epoch, args.epochs + 1):
         model.train()
         t0 = time.time()
         rng = np.random.default_rng(1000 + epoch)
@@ -477,7 +552,7 @@ def main():
         n_batches = 0
         for start in range(0, len(order), args.batch):
             idxs = order[start:start + args.batch].tolist()
-            x, targets = make_batch(imgs, boxes, idxs, augment=True)
+            x, targets = make_batch(imgs, boxes, idxs, augment=True, img_size=args.img_size)
             opt.zero_grad(set_to_none=True)
             outs = model(x)
             loss, cls_l, box_l, ctr_l = compute_loss(outs, targets)
@@ -486,8 +561,8 @@ def main():
             if global_step < warmup_steps:
                 lr_now = args.lr * (global_step + 1) / max(1, warmup_steps)
             else:
-                prog = (global_step - warmup_steps) / max(1, total_steps - warmup_steps)
-                lr_now = 1e-5 + 0.5 * (args.lr - 1e-5) * (1.0 + math.cos(math.pi * prog))
+                prog = min(1.0, (global_step - warmup_steps) / max(1, total_steps - warmup_steps))
+                lr_now = args.min_lr + 0.5 * (args.lr - args.min_lr) * (1.0 + math.cos(math.pi * prog))
             for g in opt.param_groups:
                 g["lr"] = lr_now
             opt.step()
@@ -505,19 +580,27 @@ def main():
         print(f"epoch {epoch}/{args.epochs}: loss={loss_acc/max(1,n_batches):.4f} "
               f"(cls={cls_acc/max(1,n_batches):.4f}, box={box_acc/max(1,n_batches):.4f}, "
               f"ctr={ctr_acc/max(1,n_batches):.4f}) {dt:.1f}s", flush=True)
-        torch.save(model.state_dict(), f"{args.out}/last.pt")
+        save_checkpoint(f"{args.out}/last.pt", model, opt, epoch, global_step, best_map, state_dict_only=False)
         if epoch % args.eval_every == 0 or epoch == args.epochs:
             t_eval = time.time()
-            metrics = evaluate_map(model, imgs, boxes, val_idx, device)
+            metrics = evaluate_map(model, imgs, boxes, val_idx, device, img_size=args.img_size)
             print(f"eval ep {epoch} ({time.time()-t_eval:.1f}s): mAP@0.5={metrics['mAP@0.50']:.4f} "
                   f"P@0.25={metrics['precision@0.25']:.3f} R@0.25={metrics['recall@0.25']:.3f} "
                   f"tp={metrics['tp']} fp={metrics['fp']} fn={metrics['fn']}", flush=True)
             print("  per-class AP:", metrics["per_class_ap"], flush=True)
             with open(f"{args.out}/metrics.json", "w") as f:
-                json.dump({"epoch": epoch, **metrics}, f, indent=2)
+                json.dump({
+                    "epoch": epoch,
+                    "balanced": int(args.balanced),
+                    "sampling": sampling_desc,
+                    "img_size": int(args.img_size),
+                    "train_images": len(train_idx),
+                    "val_images": len(val_idx),
+                    **metrics,
+                }, f, indent=2)
             if metrics["mAP@0.50"] > best_map:
                 best_map = metrics["mAP@0.50"]
-                torch.save(model.state_dict(), f"{args.out}/best.pt")
+                save_checkpoint(f"{args.out}/best.pt", model, opt, epoch, global_step, best_map, state_dict_only=True)
                 print("  new best saved", flush=True)
     print("training done; best mAP@0.5 =", best_map, flush=True)
 

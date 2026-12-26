@@ -1,0 +1,208 @@
+{
+  "format": "AMP1",
+  "model": "AskMe-PatchNet (DSConv-48-GAP+GMP-FC)",
+  "input_size": 48,
+  "num_attrs": 32,
+  "attrs": [
+    "metallic_foil",
+    "shiny_metal",
+    "gold_brass",
+    "glass_crystal",
+    "paper_document",
+    "wood_natural",
+    "fabric_soft",
+    "glossy_plastic",
+    "liquid_water",
+    "glowing_light",
+    "icon_emblem",
+    "logo_crest",
+    "text_label",
+    "chart_diagram",
+    "ui_control",
+    "warning_sign",
+    "kitchen_utensil",
+    "food_organic",
+    "tech_device",
+    "living_subject",
+    "crinkled_faceted",
+    "circular_round",
+    "rectangular_box",
+    "triangular_pointed",
+    "star_burst",
+    "elongated_slim",
+    "high_contrast_graphic",
+    "photorealistic",
+    "dark_moody",
+    "bright_vivid",
+    "warm_toned",
+    "cool_achromatic"
+  ],
+  "params": 39104,
+  "file_bytes": 43944,
+  "sha256": "7220b351abb11909248ba0610918040b9a4aabb32f875c9dfa3b1b2f17fa0ec5",
+  "seed": 2026,
+  "epochs": 16,
+  "train_n": 12000,
+  "val_n": 1500,
+  "train_seconds": 136.66,
+  "fp32_val_macro_f1": 0.8569,
+  "int8_val_macro_f1": 0.8565,
+  "max_prob_abs_diff_fp32_vs_int8": 0.106,
+  "int8_per_attr_f1": {
+    "metallic_foil": 0.972,
+    "shiny_metal": 0.8922,
+    "gold_brass": 1.0,
+    "glass_crystal": 0.7547,
+    "paper_document": 0.9677,
+    "wood_natural": 0.6667,
+    "fabric_soft": 0.9677,
+    "glossy_plastic": 0.5366,
+    "liquid_water": 1.0,
+    "glowing_light": 0.9643,
+    "icon_emblem": 0.9012,
+    "logo_crest": 0.9231,
+    "text_label": 0.9874,
+    "chart_diagram": 1.0,
+    "ui_control": 1.0,
+    "warning_sign": 0.9565,
+    "kitchen_utensil": 0.6525,
+    "food_organic": 0.9615,
+    "tech_device": 0.3878,
+    "living_subject": 0.7222,
+    "crinkled_faceted": 0.9669,
+    "circular_round": 0.8654,
+    "rectangular_box": 0.7794,
+    "triangular_pointed": 0.9206,
+    "star_burst": 0.6522,
+    "elongated_slim": 0.4797,
+    "high_contrast_graphic": 0.9395,
+    "photorealistic": 0.9615,
+    "dark_moody": 0.8736,
+    "bright_vivid": 0.9193,
+    "warm_toned": 0.9198,
+    "cool_achromatic": 0.9169
+  },
+  "probes_int8": {
+    "tinfoil_icon_blue_bg": {
+      "top": {
+        "metallic_foil": 0.9995,
+        "crinkled_faceted": 0.9995,
+        "shiny_metal": 0.9989,
+        "cool_achromatic": 0.9826,
+        "icon_emblem": 0.9784
+      },
+      "key_scores": {
+        "metallic_foil": 0.9995,
+        "shiny_metal": 0.9989,
+        "crinkled_faceted": 0.9995,
+        "liquid_water": 0.0,
+        "icon_emblem": 0.9784,
+        "logo_crest": 0.0,
+        "warning_sign": 0.0,
+        "chart_diagram": 0.0,
+        "paper_document": 0.001
+      }
+    },
+    "plain_blue_title_card": {
+      "top": {
+        "bright_vivid": 0.9994,
+        "cool_achromatic": 0.9992,
+        "dark_moody": 0.4673,
+        "elongated_slim": 0.0129,
+        "liquid_water": 0.0049
+      },
+      "key_scores": {
+        "metallic_foil": 0.0,
+        "shiny_metal": 0.0016,
+        "crinkled_faceted": 0.0,
+        "liquid_water": 0.0049,
+        "icon_emblem": 0.0005,
+        "logo_crest": 0.0001,
+        "warning_sign": 0.0,
+        "chart_diagram": 0.0,
+        "paper_document": 0.0
+      }
+    },
+    "circular_logo_crest": {
+      "top": {
+        "high_contrast_graphic": 0.9999,
+        "logo_crest": 0.9822,
+        "warm_toned": 0.9794,
+        "icon_emblem": 0.9751,
+        "bright_vivid": 0.9243
+      },
+      "key_scores": {
+        "metallic_foil": 0.0,
+        "shiny_metal": 0.0,
+        "crinkled_faceted": 0.0,
+        "liquid_water": 0.0,
+        "icon_emblem": 0.9751,
+        "logo_crest": 0.9822,
+        "warning_sign": 0.0,
+        "chart_diagram": 0.001,
+        "paper_document": 0.1104
+      }
+    },
+    "warning_triangle": {
+      "top": {
+        "high_contrast_graphic": 0.9998,
+        "icon_emblem": 0.999,
+        "warning_sign": 0.9944,
+        "triangular_pointed": 0.9925,
+        "dark_moody": 0.943
+      },
+      "key_scores": {
+        "metallic_foil": 0.0001,
+        "shiny_metal": 0.0002,
+        "crinkled_faceted": 0.0001,
+        "liquid_water": 0.0,
+        "icon_emblem": 0.999,
+        "logo_crest": 0.0014,
+        "warning_sign": 0.9944,
+        "chart_diagram": 0.0029,
+        "paper_document": 0.0001
+      }
+    },
+    "bar_chart": {
+      "top": {
+        "chart_diagram": 0.9999,
+        "high_contrast_graphic": 0.9997,
+        "paper_document": 0.999,
+        "cool_achromatic": 0.0258,
+        "bright_vivid": 0.0185
+      },
+      "key_scores": {
+        "metallic_foil": 0.0,
+        "shiny_metal": 0.0,
+        "crinkled_faceted": 0.0,
+        "liquid_water": 0.0,
+        "icon_emblem": 0.0005,
+        "logo_crest": 0.0,
+        "warning_sign": 0.0008,
+        "chart_diagram": 0.9999,
+        "paper_document": 0.999
+      }
+    },
+    "real_coco_val_crop": {
+      "top": {
+        "photorealistic": 0.9988,
+        "dark_moody": 0.869,
+        "glossy_plastic": 0.6435,
+        "elongated_slim": 0.5843,
+        "tech_device": 0.5804
+      },
+      "key_scores": {
+        "metallic_foil": 0.0003,
+        "shiny_metal": 0.0988,
+        "crinkled_faceted": 0.0002,
+        "liquid_water": 0.0,
+        "icon_emblem": 0.0024,
+        "logo_crest": 0.0,
+        "warning_sign": 0.0,
+        "chart_diagram": 0.0,
+        "paper_document": 0.0309
+      }
+    }
+  },
+  "dry_run": false
+}

@@ -1,35 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" shape-rendering="crispEdges">
-  <!-- Obsidian square frame -->
-  <rect x="2" y="2" width="60" height="60" rx="8" fill="#090B10" stroke="#1E293D" stroke-width="2"/>
-  <!-- Cyberpunk corner reticle accents -->
-  <rect x="6" y="6" width="10" height="2" fill="#00E5FF"/>
-  <rect x="6" y="6" width="2" height="10" fill="#00E5FF"/>
-  <rect x="48" y="6" width="10" height="2" fill="#FF2A85"/>
-  <rect x="56" y="6" width="2" height="10" fill="#FF2A85"/>
-  <rect x="6" y="56" width="10" height="2" fill="#FF2A85"/>
-  <rect x="6" y="48" width="2" height="10" fill="#FF2A85"/>
-  <rect x="48" y="56" width="10" height="2" fill="#00E5FF"/>
-  <rect x="56" y="48" width="2" height="10" fill="#00E5FF"/>
-  <!-- Pixel-art Cyber-Owl Neural Scanner (3px grid) -->
-  <!-- Ears -->
-  <rect x="14" y="12" width="6" height="3" fill="#3B537A"/>
-  <rect x="44" y="12" width="6" height="3" fill="#3B537A"/>
-  <!-- Crown & Silhouette -->
-  <rect x="11" y="15" width="42" height="3" fill="#3B537A"/>
-  <rect x="8" y="18" width="48" height="24" fill="#151D2E"/>
-  <rect x="8" y="18" width="3" height="24" fill="#3B537A"/>
-  <rect x="53" y="18" width="3" height="24" fill="#3B537A"/>
-  <rect x="11" y="42" width="42" height="6" fill="#151D2E"/>
-  <rect x="14" y="48" width="36" height="3" fill="#3B537A"/>
-  <!-- Glowing Electric Cyan Visor Eyes -->
-  <rect x="17" y="24" width="9" height="9" fill="#0B0F17"/>
-  <rect x="38" y="24" width="9" height="9" fill="#0B0F17"/>
-  <rect x="20" y="27" width="6" height="6" fill="#00E5FF"/>
-  <rect x="41" y="27" width="6" height="6" fill="#00E5FF"/>
-  <!-- Pixel highlight specs -->
-  <rect x="20" y="27" width="2" height="2" fill="#E8FFFF"/>
-  <rect x="41" y="27" width="2" height="2" fill="#E8FFFF"/>
-  <!-- Amber Beak / Neural Core -->
-  <rect x="29" y="33" width="6" height="6" fill="#FFB800"/>
-  <rect x="30" y="39" width="4" height="3" fill="#FF2A85"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Precision slate-navy app plate with crisp subtle rim (reads on both light & dark taskbars) -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#131924" stroke="#2D4A8C" stroke-width="1.5"/>
+
+  <!-- Geometric Owl Silhouette: swept ear tufts tapering cleanly into optical housing -->
+  <path d="M12 14 L23 21 H41 L52 14 C53 13.4 54 14.1 54 15.3 V31 C54 41.2 46.2 48.5 36.2 49.4 L32 54 L27.8 49.4 C17.8 48.5 10 41.2 10 31 V15.3 C10 14.1 11 13.4 12 14 Z" fill="#1D4ED8"/>
+
+  <!-- Clean recessed binocular mask (no lower jaw smile / no floating brow slivers) -->
+  <path d="M14 31 A9.5 9.5 0 0 1 31.2 25.4 L32 26.5 L32.8 25.4 A9.5 9.5 0 0 1 50 31 A11 11 0 0 1 39 42 H25 A11 11 0 0 1 14 31 Z" fill="#131924"/>
+
+  <!-- Twin Crisp White Optical Loupe Lenses -->
+  <circle cx="22.5" cy="31.5" r="8.8" fill="#FFFFFF"/>
+  <circle cx="41.5" cy="31.5" r="8.8" fill="#FFFFFF"/>
+
+  <!-- Deep Slate-Navy Optical Apertures + Specular Highlights -->
+  <circle cx="22.5" cy="31.5" r="4.2" fill="#131924"/>
+  <circle cx="41.5" cy="31.5" r="4.2" fill="#131924"/>
+  <circle cx="20.7" cy="29.7" r="1.4" fill="#FFFFFF"/>
+  <circle cx="39.7" cy="29.7" r="1.4" fill="#FFFFFF"/>
+
+  <!-- Precision Beak Chevron (clean downward diamond/wedge) -->
+  <path d="M28.2 42.5 H35.8 L32 49.2 Z" fill="#FFFFFF"/>
+
+  <!-- Vermilion Pinpoint Focus Dot on Optical Axis -->
+  <circle cx="32" cy="31.5" r="2.3" fill="#D9381E"/>
 </svg>

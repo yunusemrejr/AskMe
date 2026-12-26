@@ -3,12 +3,12 @@
   "model": "AskMe-TinyDet-v4-FCOS",
   "input_size": 160,
   "classes": 20,
+  "simd_backend": "C-AVX2+FMA",
   "cpu": "AMD Ryzen 5 7530U with Radeon Graphics",
   "weights_bytes": 128629,
-  "binary_bytes": 1291032,
-  "single_thread": {"p50_ms": 5.074, "p95_ms": 5.180},
-  "four_thread": {"p50_ms": 5.615, "p95_ms": 8.209, "samples": 48},
-  "index_growth": {"base_bytes": 15719, "dense_bytes": 22711, "ratio": 1.4448, "objects_per_chunk": 16},
-  "video": {"path": "/tmp/askme_test_multimodal_bench_1688032_1798297690599329784/VID_774.mp4", "files": 1, "duration_sec": 50.00, "keyframe_chunks": 32, "object_detections": 155, "tracks": 16, "ingest_ms": 449.0},
+  "binary_bytes": 1867320,
+  "single_thread": {"p50_ms": 4.429, "p95_ms": 5.748},
+  "four_thread": {"p50_ms": 6.164, "p95_ms": 8.038, "samples": 48},
+  "index_growth": {"base_bytes": 15989, "dense_bytes": 22981, "ratio": 1.4373, "objects_per_chunk": 16},
   "note": "latency is int8 AMW1 inference on CPU; four_thread measures 4 concurrent workers"
 }

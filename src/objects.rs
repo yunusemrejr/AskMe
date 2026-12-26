@@ -26,7 +26,7 @@ pub struct DetectedObject {
 
 /// Dominant color labels indexed by `color_id`.
 pub const COLOR_NAMES: [&str; 11] = [
-    "red", "orange", "yellow", "green", "blue", "purple", "pink", "white", "gray_", "black",
+    "red", "orange", "yellow", "green", "blue", "purple", "pink", "white", "gray", "black",
     "brown",
 ];
 
@@ -35,20 +35,20 @@ pub fn color_name(id: u8) -> &'static str {
     if id == 255 {
         return "unknown";
     }
-    let i = (id as usize).min(COLOR_NAMES.len() - 1);
-    if COLOR_NAMES[i] == "gray_" {
-        "gray"
-    } else {
-        COLOR_NAMES[i]
-    }
+    COLOR_NAMES
+        .get(id as usize)
+        .copied()
+        .unwrap_or("unknown")
 }
 
 /// Converts a color bucket id to its search token.
+#[allow(dead_code)]
 pub fn color_token(id: u8) -> &'static str {
     color_name(id)
 }
 
-/// Quantizes dominant color of the image crop covered by normalized `bbox`.
+/// Quantizes dominant color of the image crop covered by normalized `bbox`,
+/// weighting center-foreground pixels over border background pixels.
 pub fn estimate_color(img: &RgbImage, bbox: [f32; 4]) -> u8 {
     let w = img.width.max(1);
     let h = img.height.max(1);
@@ -59,32 +59,83 @@ pub fn estimate_color(img: &RgbImage, bbox: [f32; 4]) -> u8 {
     if img.data.len() < w * h * 3 {
         return 255;
     }
-    let mut r_sum = 0u64;
-    let mut g_sum = 0u64;
-    let mut b_sum = 0u64;
-    let mut n = 0u64;
+    let bw = (x1 - x0) as f32;
+    let bh = (y1 - y0) as f32;
+    let cx = x0 as f32 + bw * 0.5;
+    let cy = y0 as f32 + bh * 0.5;
     let step_y = ((y1 - y0) / 24).max(1);
     let step_x = ((x1 - x0) / 24).max(1);
+
+    // Estimate background color from the bbox perimeter ring.
+    let mut br = 0.0f32;
+    let mut bg = 0.0f32;
+    let mut bb = 0.0f32;
+    let mut bn = 0.0f32;
     let mut y = y0;
     while y < y1 {
         let mut x = x0;
         while x < x1 {
-            let off = (y * w + x) * 3;
-            r_sum += img.data[off] as u64;
-            g_sum += img.data[off + 1] as u64;
-            b_sum += img.data[off + 2] as u64;
-            n += 1;
+            let on_border = y < y0 + step_y || y + step_y >= y1 || x < x0 + step_x || x + step_x >= x1;
+            if on_border {
+                let off = (y * w + x) * 3;
+                br += img.data[off] as f32;
+                bg += img.data[off + 1] as f32;
+                bb += img.data[off + 2] as f32;
+                bn += 1.0;
+            }
             x += step_x;
         }
         y += step_y;
     }
-    if n == 0 {
+    let (has_bg, bg_r, bg_g, bg_b) = if bn > 0.0 {
+        (true, br / bn, bg / bn, bb / bn)
+    } else {
+        (false, 0.0, 0.0, 0.0)
+    };
+
+    let mut r_sum = 0.0f64;
+    let mut g_sum = 0.0f64;
+    let mut b_sum = 0.0f64;
+    let mut w_sum = 0.0f64;
+    let mut y = y0;
+    while y < y1 {
+        let dy = ((y as f32 + 0.5) - cy) / (bh * 0.5).max(1.0);
+        let mut x = x0;
+        while x < x1 {
+            let dx = ((x as f32 + 0.5) - cx) / (bw * 0.5).max(1.0);
+            let off = (y * w + x) * 3;
+            let r = img.data[off] as f32;
+            let g = img.data[off + 1] as f32;
+            let b = img.data[off + 2] as f32;
+            // Center Gaussian prior + strong foreground-vs-border color separation
+            // so border background doesn't blend opposite hues (e.g. red+blue -> pink).
+            let center_w = (-1.8 * (dx * dx + dy * dy)).exp().max(0.05);
+            let fg_boost = if has_bg {
+                let d = ((r - bg_r).powi(2) + (g - bg_g).powi(2) + (b - bg_b).powi(2)).sqrt();
+                if d > 36.0 {
+                    2.5 + (d / 40.0).clamp(0.0, 5.0)
+                } else {
+                    0.06
+                }
+            } else {
+                1.0
+            };
+            let wt = (center_w * fg_boost) as f64;
+            r_sum += r as f64 * wt;
+            g_sum += g as f64 * wt;
+            b_sum += b as f64 * wt;
+            w_sum += wt;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if w_sum <= 1e-6 {
         return 255;
     }
     classify_rgb(
-        r_sum as f32 / n as f32,
-        g_sum as f32 / n as f32,
-        b_sum as f32 / n as f32,
+        (r_sum / w_sum) as f32,
+        (g_sum / w_sum) as f32,
+        (b_sum / w_sum) as f32,
     )
 }
 
@@ -120,11 +171,11 @@ pub fn classify_rgb(r: f32, g: f32, b: f32) -> u8 {
         hue += 360.0;
     }
     // Brown is dark orange/yellow.
-    if hue >= 15.0 && hue < 50.0 && value < 0.55 {
+    if (15.0..50.0).contains(&hue) && value < 0.55 {
         return 10;
     }
     match hue {
-        h if h < 15.0 || h >= 345.0 => 0, // red
+        h if !(15.0..345.0).contains(&h) => 0, // red
         h if h < 40.0 => 1,              // orange
         h if h < 70.0 => 2,              // yellow
         h if h < 170.0 => 3,             // green
@@ -193,6 +244,7 @@ pub struct TrackSummary {
 #[derive(Clone, Debug, Default)]
 pub struct ObjectTracker {
     tracks: Vec<TrackState>,
+    completed: Vec<TrackSummary>,
     next_id: u16,
     max_age_sec: f32,
 }
@@ -201,6 +253,7 @@ impl ObjectTracker {
     pub fn new(max_age_sec: f32) -> Self {
         Self {
             tracks: Vec::new(),
+            completed: Vec::new(),
             next_id: 1,
             max_age_sec: max_age_sec.max(0.5),
         }
@@ -223,9 +276,24 @@ impl ObjectTracker {
 
     /// Associates detections at timestamp `t` and returns tracked objects.
     pub fn update(&mut self, t: f32, detections: &[Detection]) -> Vec<DetectedObject> {
-        // Drop stale tracks.
-        self.tracks
-            .retain(|tr| t - tr.last_t <= self.max_age_sec && tr.missed <= 6);
+        // Move expired/stale tracks into `completed` so summaries() retains full history.
+        let max_age = self.max_age_sec;
+        let mut kept = Vec::with_capacity(self.tracks.len());
+        for tr in self.tracks.drain(..) {
+            if t - tr.last_t <= max_age && tr.missed <= 6 {
+                kept.push(tr);
+            } else {
+                self.completed.push(TrackSummary {
+                    track_id: tr.track_id,
+                    class_id: tr.class_id,
+                    first_sec: tr.first_t,
+                    last_sec: tr.last_t,
+                    hits: tr.hits,
+                    max_score: tr.max_score,
+                });
+            }
+        }
+        self.tracks = kept;
         let mut used_tracks = vec![false; self.tracks.len()];
         let mut out: Vec<Option<DetectedObject>> = vec![None; detections.len()];
 
@@ -293,7 +361,10 @@ impl ObjectTracker {
                 continue;
             }
             let track_id = self.next_id;
-            self.next_id = self.next_id.saturating_add(1).max(1);
+            self.next_id = self.next_id.wrapping_add(1);
+            if self.next_id == 0 {
+                self.next_id = 1;
+            }
             self.tracks.push(TrackState {
                 track_id,
                 class_id: det.class_id,
@@ -318,20 +389,17 @@ impl ObjectTracker {
         out.into_iter().flatten().collect()
     }
 
-    /// Returns summaries for all tracks seen at least once.
+    /// Returns summaries for all tracks seen at least once (active + completed).
     pub fn summaries(&self) -> Vec<TrackSummary> {
-        let mut v: Vec<TrackSummary> = self
-            .tracks
-            .iter()
-            .map(|tr| TrackSummary {
-                track_id: tr.track_id,
-                class_id: tr.class_id,
-                first_sec: tr.first_t,
-                last_sec: tr.last_t,
-                hits: tr.hits,
-                max_score: tr.max_score,
-            })
-            .collect();
+        let mut v: Vec<TrackSummary> = self.completed.clone();
+        v.extend(self.tracks.iter().map(|tr| TrackSummary {
+            track_id: tr.track_id,
+            class_id: tr.class_id,
+            first_sec: tr.first_t,
+            last_sec: tr.last_t,
+            hits: tr.hits,
+            max_score: tr.max_score,
+        }));
         v.sort_by_key(|s| s.track_id);
         v
     }
@@ -413,5 +481,42 @@ mod tests {
         assert_eq!(horizontal_position([0.8, 0.0, 1.0, 0.2]), 2);
         assert_eq!(vertical_position([0.0, 0.0, 0.2, 0.2]), 0);
         assert_eq!(vertical_position([0.0, 0.8, 0.2, 1.0]), 2);
+    }
+
+    #[test]
+    fn tracker_retains_completed_summaries_and_wraps_id_skipping_zero() {
+        let mut tracker = ObjectTracker::new(1.0);
+        tracker.next_id = u16::MAX;
+        let a = Detection { class_id: 0, score: 0.9, bbox: [0.1, 0.1, 0.3, 0.4] };
+        let b = Detection { class_id: 2, score: 0.8, bbox: [0.6, 0.1, 0.8, 0.4] };
+        let out = tracker.update(0.0, &[a, b]);
+        assert_eq!(out[0].track_id, u16::MAX);
+        assert_eq!(out[1].track_id, 1);
+        let _ = tracker.update(2.5, &[]);
+        assert_eq!(tracker.track_count(), 0);
+        assert_eq!(tracker.summaries().len(), 2);
+    }
+
+    #[test]
+    fn estimate_color_weights_center_foreground_over_border_background() {
+        let w = 32usize;
+        let h = 32usize;
+        let mut data = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 3;
+                if (10..22).contains(&x) && (10..22).contains(&y) {
+                    data[off] = 225;
+                    data[off + 1] = 25;
+                    data[off + 2] = 25;
+                } else {
+                    data[off] = 20;
+                    data[off + 1] = 60;
+                    data[off + 2] = 210;
+                }
+            }
+        }
+        let img = RgbImage { width: w, height: h, data };
+        assert_eq!(estimate_color(&img, [0.0, 0.0, 1.0, 1.0]), 0); // red
     }
 }

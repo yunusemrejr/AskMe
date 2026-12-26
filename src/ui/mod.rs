@@ -1,24 +1,12 @@
-//! Native Linux GTK 3 Cyberpunk Neon GUI for AskMe.
+//! Native Linux GTK 3 Optical Pinpoint Bench GUI for AskMe.
 //!
-//! ## UX & Interaction Flow
-//! 1. **Drag & Drop Anywhere** onto the window (files, folders, ZIP/TAR/7z
-//!    archives, PDF, DOCX, PPTX, XLSX, code, images, audio, video) or use
-//!    `Ctrl+O` / `Ctrl+Shift+O`.
-//! 2. **Parallel Background Ingestion** encodes all chunks using AskMe's custom
-//!    neural networks while the header Cyber-Owl mascot scans and the bottom
-//!    status strip reports live throughput.
-//! 3. **Instant Search-as-You-Type** across all indexed modalities with optional
-//!    modality filter pills (`All`, `Docs`, `Code`, `Image`, `Audio`, `Video`).
-//! 4. **Contextual Instant-Jump Inspector**:
-//!    - Clicking any text/code/DOCX/PPTX/PDF result scrolls directly to the
-//!      matched passage and highlights the section + matched words/synonyms.
-//!    - Clicking any video result opens the built-in inline cyberpunk video
-//!      player right at the matched second (e.g. `00:44`) with a magenta
-//!      relevance heatmap timeline and synchronized audio.
-//!    - Clicking any audio result opens the inline cyberpunk waveform + live
-//!      16-band pixel EQ player starting right at the matched second.
-//!    - Clicking any image result displays the image with a crisp targeting
-//!      reticle around the neural salient foreground region.
+//! Features:
+//! - Studio Light (Archival Light-Table) default + toggleable Studio Dark (`D` or header button)
+//! - Flat individually clickable multi-match result stream from `AskMeIndex::search_matches`
+//! - Asynchronous preview decoding guarded by monotonic `preview_gen` (zero main-thread stalls)
+//! - Precision optical bounding-box overlay for query-matched hits & 2× Optical Loupe Zoom inset
+//! - Multi-match clickable pin scrubber (video & audio) + 24px Document Match Minimap
+//! - Full keyboard navigation, CapsLock-safe shortcuts, leak-free CSS theme switching & teardown
 
 #![allow(unsafe_code)]
 
@@ -26,30 +14,48 @@ pub(crate) mod ffi;
 pub(crate) mod pixel;
 pub(crate) mod theme;
 
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CStr;
-use std::os::raw::{c_char, c_uint};
+use std::os::raw::{c_char, c_int, c_uint};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::ptr;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::index::store::{default_index_path, load_index, save_index};
-use crate::index::{AskMeIndex, FileSearchResult};
+use crate::index::{AskMeIndex, SearchMatch};
 use crate::ingest::media::decode_image_preview;
 use crate::ingest::{format_timestamp, ingest_paths_parallel, IngestProgress, IngestedFile};
-use crate::media::{BgraFrame, MediaPlayer};
+use crate::media::{
+    load_document_visual_bgra, load_still_frame_bgra_exact, BgraFrame, MediaPlayer,
+};
 use crate::ml::{AskMeEncoder, Modality};
+use crate::objects::position_bucket;
 use crate::ui::ffi::*;
 use crate::ui::pixel::{
-    draw_drop_stage, draw_mascot, draw_modality_glyph, draw_object_boxes, draw_salient_reticle,
-    draw_timeline_canvas, draw_track_stripes, MascotState,
+    draw_doc_minimap, draw_drop_stage, draw_mascot, draw_modality_glyph, draw_pinpoint_overlays,
+    draw_thumbnail_tile, draw_timeline_canvas, hit_test_minimap_match, hit_test_overlay_box,
+    hit_test_timeline_pin, minimap_y_to_frac, timeline_x_to_sec, MascotState, OverlayBox,
 };
-use crate::ui::theme::{BG_GROUND, CYBERPUNK_CSS, INK_MUTED, NEON_CYAN};
+use crate::ui::theme::{build_css, palette, reader_highlight_hex, ThemePalette};
 
-/// Optional startup configuration for launching the GUI (also supports CLI
-/// flags like `--query`, `--select`, and `--screenshot-out` for deterministic
-/// visual verification!).
+extern "C" {
+    fn gtk_scrolled_window_set_overlay_scrolling(
+        sw: *mut GtkScrolledWindow,
+        overlay_scrolling: gboolean,
+    );
+}
+
+const PREVIEW_CACHE_MAX: usize = 24;
+const SYNC_PREVIEW_MAX_BYTES: u64 = 6 * 1024 * 1024;
+const MAX_ROW_FRESH_DECODES: usize = 8;
+
+/// Optional startup configuration for launching the GUI.
+/// Kept backward compatible with `src/main.rs`.
 #[derive(Clone, Debug, Default)]
 pub struct GuiOptions {
     /// Files or folders passed on the command line to ingest immediately.
@@ -60,11 +66,11 @@ pub struct GuiOptions {
     pub initial_query: Option<String>,
     /// Optional initial result row to select immediately after search.
     pub initial_select: Option<usize>,
-    /// Window width override (default `1180`).
+    /// Window width override (default `1280`).
     pub width: Option<i32>,
-    /// Window height override (default `740`).
+    /// Window height override (default `800`).
     pub height: Option<i32>,
-    /// Start muted (useful for automated headless screenshot verification).
+    /// Start muted (useful for automated screenshot verification).
     pub start_muted: bool,
 }
 
@@ -74,21 +80,72 @@ struct IngestDone {
     elapsed_ms: u128,
 }
 
-/// All live GUI state owned exclusively on the GTK main thread (accessed via
-/// `Box::into_raw` pointer passed to GTK signal callbacks).
+/// Kind of asynchronous preview decode request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewKind {
+    Image,
+    DocumentVisual,
+    VideoStill,
+}
+
+/// Completed background preview frame tagged with its monotonic `preview_gen` and cache key.
+struct PreviewResult {
+    gen: u64,
+    key: String,
+    kind: PreviewKind,
+    frame: Option<BgraFrame>,
+}
+
+/// Owned per-row drawing payload freed cleanly via GLib `destroy_data`.
+struct RowGlyphData {
+    modality: Modality,
+    dark_flag: Rc<Cell<bool>>,
+    thumb: Option<BgraFrame>,
+}
+
+extern "C" fn drop_row_glyph_data(data: gpointer, _closure: gpointer) {
+    if !data.is_null() {
+        // SAFETY: allocated with `Box::into_raw(Box::new(RowGlyphData { .. }))`.
+        unsafe { drop(Box::from_raw(data as *mut RowGlyphData)) };
+    }
+}
+
+/// All live GUI state owned exclusively on the GTK main thread.
 struct AppState {
     encoder: Arc<AskMeEncoder>,
     index: AskMeIndex,
     index_path: PathBuf,
-    results: Vec<FileSearchResult>,
+    matches: Vec<SearchMatch>,
     selected_idx: Option<usize>,
-    selected_hit_idx: usize,
     modality_filter: Option<Modality>,
+    modality_counts: [usize; 6],
+    total_files_matched: usize,
+    last_elapsed_us: u64,
+    doc_show_text: bool,
+
+    // Active visual overlay state
     player: MediaPlayer,
     static_image: Option<BgraFrame>,
-    salient_box: [f32; 4],
+    overlay_boxes: Vec<OverlayBox>,
+    focused_box_idx: Option<usize>,
+    last_visual_rect: (f64, f64, f64, f64),
+    preview_loading: bool,
 
-    // Animation & interaction state
+    // Bounded in-memory LRU preview cache (keyed by source, visual_ref, timestamp_ms)
+    preview_cache: HashMap<String, BgraFrame>,
+    preview_cache_order: VecDeque<String>,
+    sync_initial_preview: bool,
+
+    // Async preview generation guard
+    preview_gen: u64,
+    preview_done: Arc<Mutex<Option<PreviewResult>>>,
+
+    // Theme & lifecycle
+    dark_mode: bool,
+    dark_flag: Rc<Cell<bool>>,
+    installed_css: InstalledCss,
+    timeout_id: guint,
+    suppress_row_select: bool,
     tick: u64,
     drag_hover: bool,
     search_pulse_until: u64,
@@ -104,19 +161,30 @@ struct AppState {
     counter_lbl: *mut GtkWidget,
     add_files_btn: *mut GtkWidget,
     clear_btn: *mut GtkWidget,
+    theme_btn: *mut GtkWidget,
+    search_bar: *mut GtkWidget,
     search_entry: *mut GtkWidget,
+    filter_row: *mut GtkWidget,
+    search_meta_lbl: *mut GtkWidget,
     filter_btns: Vec<(Option<Modality>, *mut GtkWidget)>,
     main_stack: *mut GtkWidget,
     drop_canvas: *mut GtkWidget,
+    left_stack: *mut GtkWidget,
     result_list: *mut GtkWidget,
+    empty_title_lbl: *mut GtkWidget,
+    empty_sub_lbl: *mut GtkWidget,
     inspector_title: *mut GtkWidget,
     inspector_meta: *mut GtkWidget,
-    inspector_reason: *mut GtkWidget,
+    doc_toggle_btn: *mut GtkWidget,
     hit_nav_box: *mut GtkWidget,
     hit_count_lbl: *mut GtkWidget,
     preview_stack: *mut GtkWidget,
+    text_scroll: *mut GtkWidget,
     text_view: *mut GtkWidget,
     text_buf: *mut GtkTextBuffer,
+    tag_passage: *mut GtkTextTag,
+    tag_term: *mut GtkTextTag,
+    doc_minimap: *mut GtkWidget,
     visual_canvas: *mut GtkWidget,
     timeline_canvas: *mut GtkWidget,
     audio_hero_canvas: *mut GtkWidget,
@@ -125,14 +193,28 @@ struct AppState {
     mute_btn: *mut GtkWidget,
     time_lbl: *mut GtkWidget,
     status_lbl: *mut GtkWidget,
+    shortcut_lbl: *mut GtkWidget,
 }
 
-/// Launches AskMe's native Linux GTK 3 desktop application.
+const FILTER_LABELS: [&str; 6] = ["All", "Docs", "Code", "Image", "Audio", "Video"];
+const FILTER_DEFS: [Option<Modality>; 6] = [
+    None,
+    Some(Modality::Document),
+    Some(Modality::Code),
+    Some(Modality::Image),
+    Some(Modality::Audio),
+    Some(Modality::Video),
+];
+
+/// Launches AskMe's native Linux GTK 3 Optical Pinpoint Bench application.
 pub fn run_gui(opts: GuiOptions) {
+    let start_dark = std::env::args().any(|a| a == "--dark");
+
+    // SAFETY: called once on the main thread before any other GTK call.
     unsafe {
         gtk_init(ptr::null_mut(), ptr::null_mut());
     }
-    install_css(CYBERPUNK_CSS);
+    let installed_css = InstalledCss::install(&build_css(start_dark));
 
     let encoder = Arc::new(AskMeEncoder::new());
     let index_path = opts.index_path.unwrap_or_else(default_index_path);
@@ -141,25 +223,36 @@ pub fn run_gui(opts: GuiOptions) {
     let mut player = MediaPlayer::new();
     player.muted = opts.start_muted;
 
-    // Build GTK widget hierarchy
     let window = unsafe { gtk_window_new(GTK_WINDOW_TOPLEVEL) };
-    let title_c = cstr("AskMe");
+    let title_c = cstr("AskMe — Optical Pinpoint Bench");
     unsafe {
         gtk_window_set_title(window as *mut GtkWindow, title_c.as_ptr());
         gtk_window_set_default_size(
             window as *mut GtkWindow,
-            opts.width.unwrap_or(1180),
-            opts.height.unwrap_or(740),
+            opts.width.unwrap_or(1280),
+            opts.height.unwrap_or(800),
         );
+        gtk_widget_set_size_request(window, 920, 600);
         gtk_widget_add_events(window, GDK_KEY_PRESS_MASK);
-        // Attempt to load installed SVG app icon if present
-        for icon_path in [
-            "assets/askme.svg",
-            "/home/yemre/.local/share/icons/hicolor/scalable/apps/askme.svg",
-        ] {
-            if std::path::Path::new(icon_path).exists() {
-                let ic = cstr(icon_path);
-                let _ = gtk_window_set_icon_from_file(window as *mut GtkWindow, ic.as_ptr(), ptr::null_mut());
+
+        // Dynamic icon path: $HOME/.local/share/icons/... or ./assets/askme.svg
+        let mut icon_candidates = Vec::with_capacity(2);
+        if let Ok(home) = std::env::var("HOME") {
+            icon_candidates.push(
+                PathBuf::from(home).join(".local/share/icons/hicolor/scalable/apps/askme.svg"),
+            );
+        }
+        icon_candidates.push(PathBuf::from("assets/askme.svg"));
+        for candidate in icon_candidates {
+            if candidate.is_file() {
+                if let Some(s) = candidate.to_str() {
+                    let ic = cstr(s);
+                    let _ = gtk_window_set_icon_from_file(
+                        window as *mut GtkWindow,
+                        ic.as_ptr(),
+                        ptr::null_mut(),
+                    );
+                }
                 break;
             }
         }
@@ -169,17 +262,17 @@ pub fn run_gui(opts: GuiOptions) {
     let root = unsafe { gtk_box_new(GTK_ORIENTATION_VERTICAL, 0) };
     unsafe { gtk_container_add(window as *mut GtkContainer, root) };
 
-    // --- 1. Minimal Top Bar ---
+    // --- 1. Header Bar ---
     let topbar = unsafe { gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10) };
     add_class(topbar, "askme-topbar");
 
     let mascot_canvas = unsafe { gtk_drawing_area_new() };
-    unsafe { gtk_widget_set_size_request(mascot_canvas, 34, 30) };
+    unsafe { gtk_widget_set_size_request(mascot_canvas, 36, 32) };
 
     let brand_lbl = unsafe { gtk_label_new(cstr("AskMe").as_ptr()) };
     add_class(brand_lbl, "askme-brand");
 
-    let counter_lbl = unsafe { gtk_label_new(cstr("0 files · 0 chunks").as_ptr()) };
+    let counter_lbl = unsafe { gtk_label_new(cstr("0 files").as_ptr()) };
     add_class(counter_lbl, "askme-counter");
 
     let add_files_btn = unsafe { gtk_button_new_with_label(cstr("+ Files").as_ptr()) };
@@ -189,62 +282,74 @@ pub fn run_gui(opts: GuiOptions) {
 
     let add_folder_btn = unsafe { gtk_button_new_with_label(cstr("+ Folder").as_ptr()) };
     add_class(add_folder_btn, "askme-btn");
-    unsafe { gtk_widget_set_tooltip_text(add_folder_btn, cstr("Add folder recursively (Ctrl+Shift+O)").as_ptr()) };
+    unsafe {
+        gtk_widget_set_tooltip_text(
+            add_folder_btn,
+            cstr("Add folder recursively (Ctrl+Shift+O)").as_ptr(),
+        )
+    };
 
     let clear_btn = unsafe { gtk_button_new_with_label(cstr("Clear").as_ptr()) };
-    add_class(clear_btn, "askme-btn");
     add_class(clear_btn, "askme-btn-danger");
+
+    let theme_btn =
+        unsafe { gtk_button_new_with_label(cstr(if start_dark { "Light" } else { "Dark" }).as_ptr()) };
+    add_class(theme_btn, "askme-btn-ghost");
+    unsafe {
+        gtk_widget_set_margin_start(theme_btn, 8);
+        gtk_widget_set_tooltip_text(theme_btn, cstr("Toggle Studio Light / Dark (D)").as_ptr())
+    };
 
     unsafe {
         gtk_box_pack_start(topbar as *mut GtkBox, mascot_canvas, FALSE, FALSE, 0);
         gtk_box_pack_start(topbar as *mut GtkBox, brand_lbl, FALSE, FALSE, 2);
-        gtk_box_pack_start(topbar as *mut GtkBox, counter_lbl, FALSE, FALSE, 8);
+        gtk_box_pack_start(topbar as *mut GtkBox, counter_lbl, FALSE, FALSE, 6);
+        gtk_box_pack_end(topbar as *mut GtkBox, theme_btn, FALSE, FALSE, 0);
         gtk_box_pack_end(topbar as *mut GtkBox, clear_btn, FALSE, FALSE, 0);
         gtk_box_pack_end(topbar as *mut GtkBox, add_folder_btn, FALSE, FALSE, 0);
         gtk_box_pack_end(topbar as *mut GtkBox, add_files_btn, FALSE, FALSE, 0);
         gtk_box_pack_start(root as *mut GtkBox, topbar, FALSE, FALSE, 0);
     }
 
-    // --- 2. Command Search Bar + Modality Filter Strip ---
-    let search_bar = unsafe { gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10) };
+    // --- 2. Elevated Omni-Search + Sieve Filter Bar ---
+    let search_bar = unsafe { gtk_box_new(GTK_ORIENTATION_VERTICAL, 8) };
     add_class(search_bar, "askme-search-bar");
 
+    let search_row = unsafe { gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10) };
     let search_entry = unsafe { gtk_entry_new() };
     add_class(search_entry, "askme-search");
     unsafe {
+        gtk_widget_set_size_request(search_entry, -1, 44);
         gtk_entry_set_placeholder_text(
             search_entry as *mut GtkEntry,
-            cstr("Ask anything across dropped files… e.g. \"bird at night and angry\"").as_ptr(),
+            cstr("Search videos, documents, images, audio, and code…").as_ptr(),
         );
         gtk_widget_set_hexpand(search_entry, TRUE);
-        gtk_box_pack_start(search_bar as *mut GtkBox, search_entry, TRUE, TRUE, 0);
+        gtk_box_pack_start(search_row as *mut GtkBox, search_entry, TRUE, TRUE, 0);
+        gtk_box_pack_start(search_bar as *mut GtkBox, search_row, FALSE, FALSE, 0);
     }
 
-    let filter_box = unsafe { gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4) };
-    let filter_defs: [(Option<Modality>, &str); 6] = [
-        (None, "All"),
-        (Some(Modality::Document), "Docs"),
-        (Some(Modality::Code), "Code"),
-        (Some(Modality::Image), "Image"),
-        (Some(Modality::Audio), "Audio"),
-        (Some(Modality::Video), "Video"),
-    ];
-    let mut filter_btns = Vec::new();
-    for (idx, (m, label)) in filter_defs.iter().enumerate() {
+    let filter_row = unsafe { gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6) };
+    let mut filter_btns = Vec::with_capacity(6);
+    for (idx, (&m, &label)) in FILTER_DEFS.iter().zip(FILTER_LABELS.iter()).enumerate() {
         let btn = unsafe { gtk_button_new_with_label(cstr(label).as_ptr()) };
         add_class(btn, "askme-filter");
         if idx == 0 {
             add_class(btn, "askme-filter-active");
         }
-        unsafe { gtk_box_pack_start(filter_box as *mut GtkBox, btn, FALSE, FALSE, 0) };
-        filter_btns.push((*m, btn));
+        unsafe { gtk_box_pack_start(filter_row as *mut GtkBox, btn, FALSE, FALSE, 0) };
+        filter_btns.push((m, btn));
     }
+    let search_meta_lbl = unsafe { gtk_label_new(cstr("").as_ptr()) };
+    add_class(search_meta_lbl, "askme-search-meta");
     unsafe {
-        gtk_box_pack_end(search_bar as *mut GtkBox, filter_box, FALSE, FALSE, 0);
+        gtk_label_set_xalign(search_meta_lbl as *mut GtkLabel, 1.0);
+        gtk_box_pack_end(filter_row as *mut GtkBox, search_meta_lbl, FALSE, FALSE, 0);
+        gtk_box_pack_start(search_bar as *mut GtkBox, filter_row, FALSE, FALSE, 0);
         gtk_box_pack_start(root as *mut GtkBox, search_bar, FALSE, FALSE, 0);
     }
 
-    // --- 3. Main Stack: Empty Drop Stage <-> Split Master/Inspector Workbench ---
+    // --- 3. Main Stack: Drop Stage <-> Split Master/Inspector Workbench ---
     let main_stack = unsafe { gtk_stack_new() };
     unsafe {
         gtk_widget_set_vexpand(main_stack, TRUE);
@@ -258,11 +363,11 @@ pub fn run_gui(opts: GuiOptions) {
         gtk_stack_add_named(main_stack as *mut GtkStack, drop_canvas, cstr("drop").as_ptr());
     }
 
-    // Split Paned Workbench
     let paned = unsafe { gtk_paned_new(GTK_ORIENTATION_HORIZONTAL) };
-    unsafe { gtk_paned_set_position(paned as *mut GtkPaned, 420) };
+    unsafe { gtk_paned_set_position(paned as *mut GtkPaned, 440) };
 
-    // Left Pane: Ranked Results List
+    // Left Pane: Flat Clickable Match Stream OR Honest Empty-Search State
+    let left_stack = unsafe { gtk_stack_new() };
     let left_scroll = unsafe { gtk_scrolled_window_new(ptr::null_mut(), ptr::null_mut()) };
     add_class(left_scroll, "askme-left-pane");
     unsafe {
@@ -271,16 +376,33 @@ pub fn run_gui(opts: GuiOptions) {
             GTK_POLICY_NEVER,
             GTK_POLICY_AUTOMATIC,
         );
+        gtk_scrolled_window_set_overlay_scrolling(left_scroll as *mut GtkScrolledWindow, FALSE);
     }
     let result_list = unsafe { gtk_list_box_new() };
     add_class(result_list, "askme-list");
     unsafe {
         gtk_list_box_set_selection_mode(result_list as *mut GtkListBox, GTK_SELECTION_SINGLE);
         gtk_container_add(left_scroll as *mut GtkContainer, result_list);
-        gtk_paned_pack1(paned as *mut GtkPaned, left_scroll, TRUE, FALSE);
+        gtk_stack_add_named(left_stack as *mut GtkStack, left_scroll, cstr("results").as_ptr());
     }
 
-    // Right Pane: Contextual Instant-Jump Inspector
+    let empty_box = unsafe { gtk_box_new(GTK_ORIENTATION_VERTICAL, 6) };
+    add_class(empty_box, "askme-empty-search");
+    let empty_title_lbl = unsafe { gtk_label_new(cstr("No strong matches").as_ptr()) };
+    add_class(empty_title_lbl, "askme-empty-title");
+    let empty_sub_lbl = unsafe { gtk_label_new(cstr("").as_ptr()) };
+    add_class(empty_sub_lbl, "askme-empty-sub");
+    unsafe {
+        gtk_widget_set_valign(empty_box, GTK_ALIGN_CENTER);
+        gtk_label_set_line_wrap(empty_title_lbl as *mut GtkLabel, TRUE);
+        gtk_label_set_line_wrap(empty_sub_lbl as *mut GtkLabel, TRUE);
+        gtk_box_pack_start(empty_box as *mut GtkBox, empty_title_lbl, FALSE, FALSE, 0);
+        gtk_box_pack_start(empty_box as *mut GtkBox, empty_sub_lbl, FALSE, FALSE, 0);
+        gtk_stack_add_named(left_stack as *mut GtkStack, empty_box, cstr("empty").as_ptr());
+        gtk_paned_pack1(paned as *mut GtkPaned, left_stack, FALSE, FALSE);
+    }
+
+    // Right Pane: Precision Inspector
     let right_box = unsafe { gtk_box_new(GTK_ORIENTATION_VERTICAL, 0) };
     add_class(right_box, "askme-right-pane");
 
@@ -292,51 +414,51 @@ pub fn run_gui(opts: GuiOptions) {
     add_class(inspector_title, "askme-inspector-title");
     let inspector_meta = unsafe { gtk_label_new(cstr("").as_ptr()) };
     add_class(inspector_meta, "askme-inspector-meta");
-    let inspector_reason = unsafe { gtk_label_new(cstr("").as_ptr()) };
-    add_class(inspector_reason, "askme-inspector-reason");
     unsafe {
         gtk_label_set_xalign(inspector_title as *mut GtkLabel, 0.0);
         gtk_label_set_ellipsize(inspector_title as *mut GtkLabel, PANGO_ELLIPSIZE_END);
         gtk_label_set_xalign(inspector_meta as *mut GtkLabel, 0.0);
         gtk_label_set_ellipsize(inspector_meta as *mut GtkLabel, PANGO_ELLIPSIZE_END);
-        gtk_label_set_xalign(inspector_reason as *mut GtkLabel, 0.0);
-        gtk_label_set_ellipsize(inspector_reason as *mut GtkLabel, PANGO_ELLIPSIZE_END);
         gtk_box_pack_start(insp_titles as *mut GtkBox, inspector_title, FALSE, FALSE, 0);
         gtk_box_pack_start(insp_titles as *mut GtkBox, inspector_meta, FALSE, FALSE, 0);
-        gtk_box_pack_start(insp_titles as *mut GtkBox, inspector_reason, FALSE, FALSE, 0);
         gtk_box_pack_start(insp_head as *mut GtkBox, insp_titles, TRUE, TRUE, 0);
     }
 
-    // Next / Prev match moment stepper + Open External button in inspector header
-    let insp_actions = unsafe { gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6) };
+    let insp_actions = unsafe { gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8) };
+    let doc_toggle_btn = unsafe { gtk_button_new_with_label(cstr("Show Text").as_ptr()) };
+    add_class(doc_toggle_btn, "askme-btn");
+    let hit_nav_box = unsafe { gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2) };
+    let prev_hit_btn = unsafe { gtk_button_new_with_label(cstr("‹ Prev").as_ptr()) };
+    add_class(prev_hit_btn, "askme-btn-stepper");
+    let hit_count_lbl = unsafe { gtk_label_new(cstr("1/1").as_ptr()) };
+    add_class(hit_count_lbl, "askme-hit-count");
+    let next_hit_btn = unsafe { gtk_button_new_with_label(cstr("Next ›").as_ptr()) };
+    add_class(next_hit_btn, "askme-btn-stepper");
     let open_ext_btn = unsafe { gtk_button_new_with_label(cstr("Open").as_ptr()) };
     add_class(open_ext_btn, "askme-btn");
-    let hit_nav_box = unsafe { gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4) };
-    let prev_hit_btn = unsafe { gtk_button_new_with_label(cstr("‹").as_ptr()) };
-    add_class(prev_hit_btn, "askme-btn");
-    let hit_count_lbl = unsafe { gtk_label_new(cstr("1/1").as_ptr()) };
-    add_class(hit_count_lbl, "askme-counter");
-    let next_hit_btn = unsafe { gtk_button_new_with_label(cstr("›").as_ptr()) };
-    add_class(next_hit_btn, "askme-btn");
+
     unsafe {
         gtk_widget_set_valign(insp_actions, GTK_ALIGN_CENTER);
+        gtk_widget_set_margin_start(open_ext_btn, 2);
         gtk_box_pack_start(hit_nav_box as *mut GtkBox, prev_hit_btn, FALSE, FALSE, 0);
         gtk_box_pack_start(hit_nav_box as *mut GtkBox, hit_count_lbl, FALSE, FALSE, 2);
         gtk_box_pack_start(hit_nav_box as *mut GtkBox, next_hit_btn, FALSE, FALSE, 0);
+        gtk_box_pack_start(insp_actions as *mut GtkBox, doc_toggle_btn, FALSE, FALSE, 0);
         gtk_box_pack_start(insp_actions as *mut GtkBox, hit_nav_box, FALSE, FALSE, 0);
         gtk_box_pack_start(insp_actions as *mut GtkBox, open_ext_btn, FALSE, FALSE, 0);
         gtk_box_pack_end(insp_head as *mut GtkBox, insp_actions, FALSE, FALSE, 0);
         gtk_box_pack_start(right_box as *mut GtkBox, insp_head, FALSE, FALSE, 0);
     }
 
-    // Contextual Preview Stack: `text`, `visual` (Image/Video), `audio`
+    // Preview Stack: `text`, `visual`, `audio`
     let preview_stack = unsafe { gtk_stack_new() };
     unsafe {
         gtk_widget_set_vexpand(preview_stack, TRUE);
         gtk_widget_set_hexpand(preview_stack, TRUE);
     }
 
-    // Preview 1: Highlighted Document / Code Reader
+    // Preview 1: Text / Code Reader + 24px Document Match Minimap
+    let text_hbox = unsafe { gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0) };
     let text_scroll = unsafe { gtk_scrolled_window_new(ptr::null_mut(), ptr::null_mut()) };
     unsafe {
         gtk_scrolled_window_set_policy(
@@ -344,56 +466,57 @@ pub fn run_gui(opts: GuiOptions) {
             GTK_POLICY_AUTOMATIC,
             GTK_POLICY_AUTOMATIC,
         );
+        gtk_widget_set_hexpand(text_scroll, TRUE);
+        gtk_widget_set_vexpand(text_scroll, TRUE);
     }
     let text_view = unsafe { gtk_text_view_new() };
     add_class(text_view, "askme-reader");
     let text_buf = unsafe { gtk_text_view_get_buffer(text_view as *mut GtkTextView) };
-    unsafe {
+    let (p_bg_hex, t_fg_hex, t_bg_hex) = reader_highlight_hex(start_dark);
+    let (tag_passage, tag_term) = unsafe {
         gtk_text_view_set_editable(text_view as *mut GtkTextView, FALSE);
         gtk_text_view_set_cursor_visible(text_view as *mut GtkTextView, FALSE);
         gtk_text_view_set_wrap_mode(text_view as *mut GtkTextView, GTK_WRAP_WORD_CHAR);
-        gtk_text_view_set_left_margin(text_view as *mut GtkTextView, 16);
-        gtk_text_view_set_right_margin(text_view as *mut GtkTextView, 16);
-        gtk_text_view_set_top_margin(text_view as *mut GtkTextView, 14);
-        gtk_text_view_set_bottom_margin(text_view as *mut GtkTextView, 14);
+        gtk_text_view_set_left_margin(text_view as *mut GtkTextView, 18);
+        gtk_text_view_set_right_margin(text_view as *mut GtkTextView, 18);
+        gtk_text_view_set_top_margin(text_view as *mut GtkTextView, 16);
+        gtk_text_view_set_bottom_margin(text_view as *mut GtkTextView, 16);
         gtk_text_view_set_pixels_above_lines(text_view as *mut GtkTextView, 3);
         gtk_text_view_set_pixels_below_lines(text_view as *mut GtkTextView, 5);
         gtk_text_view_set_pixels_inside_wrap(text_view as *mut GtkTextView, 5);
 
-        // Create refined, high-legibility cyberpunk highlight tags
-        let t_pass = cstr("passage_hl");
-        let p_bg = cstr("background");
-        let v_bg = cstr("#112131");
-        let _ = gtk_text_buffer_create_tag(
+        let tp = gtk_text_buffer_create_tag(
             text_buf,
-            t_pass.as_ptr(),
-            p_bg.as_ptr(),
-            v_bg.as_ptr(),
+            cstr("passage_hl").as_ptr(),
+            cstr("background").as_ptr(),
+            cstr(p_bg_hex).as_ptr(),
             ptr::null::<c_char>(),
         );
-
-        let t_term = cstr("term_hl");
-        let p_fg = cstr("foreground");
-        let v_fg = cstr("#00E5FF");
-        let v_tbg = cstr("#0B3040");
-        let p_wt = cstr("weight");
-        let _ = gtk_text_buffer_create_tag(
+        let tt = gtk_text_buffer_create_tag(
             text_buf,
-            t_term.as_ptr(),
-            p_fg.as_ptr(),
-            v_fg.as_ptr(),
-            p_bg.as_ptr(),
-            v_tbg.as_ptr(),
-            p_wt.as_ptr(),
-            700 as std::os::raw::c_int,
+            cstr("term_hl").as_ptr(),
+            cstr("foreground").as_ptr(),
+            cstr(t_fg_hex).as_ptr(),
+            cstr("background").as_ptr(),
+            cstr(t_bg_hex).as_ptr(),
+            cstr("weight").as_ptr(),
+            700 as c_int,
             ptr::null::<c_char>(),
         );
-
+        (tp, tt)
+    };
+    let doc_minimap = unsafe { gtk_drawing_area_new() };
+    add_class(doc_minimap, "askme-minimap");
+    unsafe {
+        gtk_widget_set_size_request(doc_minimap, 24, -1);
+        gtk_widget_add_events(doc_minimap, GDK_BUTTON_PRESS_MASK);
         gtk_container_add(text_scroll as *mut GtkContainer, text_view);
-        gtk_stack_add_named(preview_stack as *mut GtkStack, text_scroll, cstr("text").as_ptr());
+        gtk_box_pack_start(text_hbox as *mut GtkBox, text_scroll, TRUE, TRUE, 0);
+        gtk_box_pack_end(text_hbox as *mut GtkBox, doc_minimap, FALSE, FALSE, 0);
+        gtk_stack_add_named(preview_stack as *mut GtkStack, text_hbox, cstr("text").as_ptr());
     }
 
-    // Preview 2: Inline Image & Video Player Canvas + Heatmap Timeline
+    // Preview 2: Optical Matte Visual Stage (Image / Video / Document-Visual) + Pin Scrubber
     let visual_vbox = unsafe { gtk_box_new(GTK_ORIENTATION_VERTICAL, 0) };
     let visual_canvas = unsafe { gtk_drawing_area_new() };
     unsafe {
@@ -404,31 +527,29 @@ pub fn run_gui(opts: GuiOptions) {
     }
     let timeline_canvas = unsafe { gtk_drawing_area_new() };
     unsafe {
-        gtk_widget_set_size_request(timeline_canvas, -1, 56);
-        gtk_widget_add_events(timeline_canvas, GDK_BUTTON_PRESS_MASK | GDK_POINTER_MOTION_MASK);
+        gtk_widget_set_size_request(timeline_canvas, -1, 76);
+        gtk_widget_add_events(timeline_canvas, GDK_BUTTON_PRESS_MASK);
         gtk_box_pack_start(visual_vbox as *mut GtkBox, timeline_canvas, FALSE, FALSE, 0);
         gtk_stack_add_named(preview_stack as *mut GtkStack, visual_vbox, cstr("visual").as_ptr());
     }
 
-    // Preview 3: Inline Audio Waveform + Live 16-Band Pixel EQ Player
+    // Preview 3: Audio Hero Waveform + Multi-Match Pins + 16-Band EQ
     let audio_hero_canvas = unsafe { gtk_drawing_area_new() };
     unsafe {
         gtk_widget_set_vexpand(audio_hero_canvas, TRUE);
         gtk_widget_set_hexpand(audio_hero_canvas, TRUE);
-        gtk_widget_add_events(audio_hero_canvas, GDK_BUTTON_PRESS_MASK | GDK_POINTER_MOTION_MASK);
+        gtk_widget_add_events(audio_hero_canvas, GDK_BUTTON_PRESS_MASK);
         gtk_stack_add_named(preview_stack as *mut GtkStack, audio_hero_canvas, cstr("audio").as_ptr());
     }
 
     unsafe { gtk_box_pack_start(right_box as *mut GtkBox, preview_stack, TRUE, TRUE, 0) };
 
-    // Media Control Bar (Play/Pause, Jump-to-Match, ±5s, Timecode, Mute, External mpv)
+    // Media Controls Bar
     let media_bar = unsafe { gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6) };
     add_class(media_bar, "askme-media-bar");
-    let play_btn = unsafe { gtk_button_new_with_label(cstr("▶ Play").as_ptr()) };
+    let play_btn = unsafe { gtk_button_new_with_label(cstr("Play").as_ptr()) };
     add_class(play_btn, "askme-btn");
     add_class(play_btn, "askme-btn-accent");
-    let jump_match_btn = unsafe { gtk_button_new_with_label(cstr("@ Match").as_ptr()) };
-    add_class(jump_match_btn, "askme-btn");
     let back5_btn = unsafe { gtk_button_new_with_label(cstr("-5s").as_ptr()) };
     add_class(back5_btn, "askme-btn");
     let fwd5_btn = unsafe { gtk_button_new_with_label(cstr("+5s").as_ptr()) };
@@ -439,16 +560,12 @@ pub fn run_gui(opts: GuiOptions) {
         gtk_button_new_with_label(cstr(if opts.start_muted { "Muted" } else { "Audio On" }).as_ptr())
     };
     add_class(mute_btn, "askme-btn");
-    let mpv_btn = unsafe { gtk_button_new_with_label(cstr("External").as_ptr()) };
-    add_class(mpv_btn, "askme-btn");
 
     unsafe {
         gtk_box_pack_start(media_bar as *mut GtkBox, play_btn, FALSE, FALSE, 0);
-        gtk_box_pack_start(media_bar as *mut GtkBox, jump_match_btn, FALSE, FALSE, 0);
         gtk_box_pack_start(media_bar as *mut GtkBox, back5_btn, FALSE, FALSE, 0);
         gtk_box_pack_start(media_bar as *mut GtkBox, fwd5_btn, FALSE, FALSE, 0);
         gtk_box_pack_start(media_bar as *mut GtkBox, time_lbl, TRUE, FALSE, 8);
-        gtk_box_pack_end(media_bar as *mut GtkBox, mpv_btn, FALSE, FALSE, 0);
         gtk_box_pack_end(media_bar as *mut GtkBox, mute_btn, FALSE, FALSE, 0);
         gtk_box_pack_start(right_box as *mut GtkBox, media_bar, FALSE, FALSE, 0);
 
@@ -457,11 +574,13 @@ pub fn run_gui(opts: GuiOptions) {
         gtk_box_pack_start(root as *mut GtkBox, main_stack, TRUE, TRUE, 0);
     }
 
-    // --- 4. Bottom Status Strip ---
-    let status_bar = unsafe { gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10) };
+    // --- 4. Footer Bar (exact verbatim credit required on right) ---
+    let status_bar = unsafe { gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12) };
     add_class(status_bar, "askme-statusbar");
-    let status_lbl = unsafe { gtk_label_new(cstr("Ready").as_ptr()) };
+    let status_lbl = unsafe { gtk_label_new(cstr("").as_ptr()) };
     add_class(status_lbl, "askme-status-text");
+    let shortcut_lbl = unsafe { gtk_label_new(cstr("Ctrl+O Add files").as_ptr()) };
+    add_class(shortcut_lbl, "askme-status-hint");
     let credit_lbl = unsafe {
         gtk_label_new(
             cstr("a project by yunusemrevurgun.com, part of his Penguin Apps collection").as_ptr(),
@@ -470,13 +589,15 @@ pub fn run_gui(opts: GuiOptions) {
     add_class(credit_lbl, "askme-status-text");
     unsafe {
         gtk_label_set_xalign(status_lbl as *mut GtkLabel, 0.0);
+        gtk_label_set_ellipsize(status_lbl as *mut GtkLabel, PANGO_ELLIPSIZE_END);
         gtk_label_set_xalign(credit_lbl as *mut GtkLabel, 1.0);
         gtk_box_pack_start(status_bar as *mut GtkBox, status_lbl, TRUE, TRUE, 0);
+        gtk_box_pack_start(status_bar as *mut GtkBox, shortcut_lbl, FALSE, FALSE, 12);
         gtk_box_pack_end(status_bar as *mut GtkBox, credit_lbl, FALSE, FALSE, 0);
         gtk_box_pack_start(root as *mut GtkBox, status_bar, FALSE, FALSE, 0);
     }
 
-    // Configure native Drag-and-Drop on the entire window
+    // Drag & Drop across entire window
     let uri_target = cstr("text/uri-list");
     let target_entry = GtkTargetEntry {
         target: uri_target.as_ptr(),
@@ -487,18 +608,33 @@ pub fn run_gui(opts: GuiOptions) {
         gtk_drag_dest_set(window, GTK_DEST_DEFAULT_ALL, &target_entry, 1, GDK_ACTION_COPY);
     }
 
-    // Allocate shared UI state on heap for GTK callbacks
     let state = Box::new(AppState {
         encoder,
         index,
         index_path,
-        results: Vec::new(),
+        matches: Vec::new(),
         selected_idx: None,
-        selected_hit_idx: 0,
         modality_filter: None,
+        modality_counts: [0; 6],
+        total_files_matched: 0,
+        last_elapsed_us: 0,
+        doc_show_text: false,
         player,
         static_image: None,
-        salient_box: [0.0; 4],
+        overlay_boxes: Vec::new(),
+        focused_box_idx: None,
+        last_visual_rect: (0.0, 0.0, 0.0, 0.0),
+        preview_loading: false,
+        preview_cache: HashMap::new(),
+        preview_cache_order: VecDeque::new(),
+        sync_initial_preview: false,
+        preview_gen: 0,
+        preview_done: Arc::new(Mutex::new(None)),
+        dark_mode: start_dark,
+        dark_flag: Rc::new(Cell::new(start_dark)),
+        installed_css,
+        timeout_id: 0,
+        suppress_row_select: false,
         tick: 0,
         drag_hover: false,
         search_pulse_until: 0,
@@ -512,19 +648,30 @@ pub fn run_gui(opts: GuiOptions) {
         counter_lbl,
         add_files_btn,
         clear_btn,
+        theme_btn,
+        search_bar,
         search_entry,
+        filter_row,
+        search_meta_lbl,
         filter_btns: filter_btns.clone(),
         main_stack,
         drop_canvas,
+        left_stack,
         result_list,
+        empty_title_lbl,
+        empty_sub_lbl,
         inspector_title,
         inspector_meta,
-        inspector_reason,
+        doc_toggle_btn,
         hit_nav_box,
         hit_count_lbl,
         preview_stack,
+        text_scroll,
         text_view,
         text_buf,
+        tag_passage,
+        tag_term,
+        doc_minimap,
         visual_canvas,
         timeline_canvas,
         audio_hero_canvas,
@@ -533,10 +680,11 @@ pub fn run_gui(opts: GuiOptions) {
         mute_btn,
         time_lbl,
         status_lbl,
+        shortcut_lbl,
     });
     let state_ptr = Box::into_raw(state);
 
-    // Connect all GTK signals
+    // Connect GTK signals
     connect_signal(window as gpointer, "destroy", on_destroy as gpointer, state_ptr as gpointer);
     connect_signal(window as gpointer, "key-press-event", on_key_press as gpointer, state_ptr as gpointer);
     connect_signal(window as gpointer, "drag-data-received", on_drag_data as gpointer, state_ptr as gpointer);
@@ -548,24 +696,46 @@ pub fn run_gui(opts: GuiOptions) {
     connect_signal(visual_canvas as gpointer, "draw", on_draw_visual as gpointer, state_ptr as gpointer);
     connect_signal(visual_canvas as gpointer, "button-press-event", on_visual_click as gpointer, state_ptr as gpointer);
     connect_signal(timeline_canvas as gpointer, "draw", on_draw_timeline as gpointer, state_ptr as gpointer);
-    connect_signal(timeline_canvas as gpointer, "button-press-event", on_timeline_seek as gpointer, state_ptr as gpointer);
+    connect_signal(timeline_canvas as gpointer, "button-press-event", on_timeline_click as gpointer, state_ptr as gpointer);
     connect_signal(audio_hero_canvas as gpointer, "draw", on_draw_audio_hero as gpointer, state_ptr as gpointer);
-    connect_signal(audio_hero_canvas as gpointer, "button-press-event", on_timeline_seek as gpointer, state_ptr as gpointer);
+    connect_signal(audio_hero_canvas as gpointer, "button-press-event", on_timeline_click as gpointer, state_ptr as gpointer);
+    connect_signal(doc_minimap as gpointer, "draw", on_draw_minimap as gpointer, state_ptr as gpointer);
+    connect_signal(doc_minimap as gpointer, "button-press-event", on_minimap_click as gpointer, state_ptr as gpointer);
 
     connect_signal(search_entry as gpointer, "changed", on_search_changed as gpointer, state_ptr as gpointer);
+    connect_signal(search_entry as gpointer, "icon-release", on_search_icon_release as gpointer, state_ptr as gpointer);
     connect_signal(result_list as gpointer, "row-selected", on_row_selected as gpointer, state_ptr as gpointer);
     connect_signal(add_files_btn as gpointer, "clicked", on_add_files as gpointer, state_ptr as gpointer);
     connect_signal(add_folder_btn as gpointer, "clicked", on_add_folder as gpointer, state_ptr as gpointer);
     connect_signal(clear_btn as gpointer, "clicked", on_clear as gpointer, state_ptr as gpointer);
+    connect_signal(theme_btn as gpointer, "clicked", on_toggle_theme as gpointer, state_ptr as gpointer);
+    connect_signal(doc_toggle_btn as gpointer, "clicked", on_toggle_doc_view as gpointer, state_ptr as gpointer);
     connect_signal(prev_hit_btn as gpointer, "clicked", on_prev_hit as gpointer, state_ptr as gpointer);
     connect_signal(next_hit_btn as gpointer, "clicked", on_next_hit as gpointer, state_ptr as gpointer);
     connect_signal(open_ext_btn as gpointer, "clicked", on_open_external_any as gpointer, state_ptr as gpointer);
     connect_signal(play_btn as gpointer, "clicked", on_play_toggle as gpointer, state_ptr as gpointer);
-    connect_signal(jump_match_btn as gpointer, "clicked", on_jump_match as gpointer, state_ptr as gpointer);
     connect_signal(back5_btn as gpointer, "clicked", on_seek_back as gpointer, state_ptr as gpointer);
     connect_signal(fwd5_btn as gpointer, "clicked", on_seek_fwd as gpointer, state_ptr as gpointer);
     connect_signal(mute_btn as gpointer, "clicked", on_mute_toggle as gpointer, state_ptr as gpointer);
-    connect_signal(mpv_btn as gpointer, "clicked", on_open_mpv as gpointer, state_ptr as gpointer);
+
+    // Redraw minimap whenever the text scrolled window moves
+    unsafe {
+        let vadj = gtk_scrolled_window_get_vadjustment(text_scroll as *mut GtkScrolledWindow);
+        if !vadj.is_null() {
+            connect_signal(
+                vadj as gpointer,
+                "value-changed",
+                on_text_scroll_changed as gpointer,
+                state_ptr as gpointer,
+            );
+            connect_signal(
+                vadj as gpointer,
+                "changed",
+                on_text_scroll_changed as gpointer,
+                state_ptr as gpointer,
+            );
+        }
+    }
 
     for (idx, &(_, btn)) in filter_btns.iter().enumerate() {
         let cb: extern "C" fn(*mut GtkWidget, gpointer) = match idx {
@@ -583,6 +753,7 @@ pub fn run_gui(opts: GuiOptions) {
         gtk_widget_show_all(window);
         gtk_widget_hide(media_bar);
         gtk_widget_hide(hit_nav_box);
+        gtk_widget_hide(doc_toggle_btn);
         let st = &mut *state_ptr;
         st.refresh_corpus_view();
         if !opts.initial_paths.is_empty() {
@@ -591,19 +762,311 @@ pub fn run_gui(opts: GuiOptions) {
             let cq = cstr(&q);
             gtk_entry_set_text(st.search_entry as *mut GtkEntry, cq.as_ptr());
             if let Some(sel) = st.pending_initial_select.take() {
-                st.select_result_row(sel);
+                st.sync_initial_preview = true;
+                st.select_match_row(sel);
+                st.sync_initial_preview = false;
             }
         }
-        // Unified 30 Hz animation + video playback + background ingest poller
-        g_timeout_add(33, on_tick, state_ptr as gpointer);
+        st.timeout_id = g_timeout_add(33, on_tick, state_ptr as gpointer);
         gtk_main();
-        // Clean teardown of state & background child processes
-        let boxed = Box::from_raw(state_ptr);
+
+        // Clean teardown: stop timer & player before dropping state + CSS provider
+        let mut boxed = Box::from_raw(state_ptr);
+        remove_timeout(boxed.timeout_id);
+        boxed.timeout_id = 0;
+        boxed.player.clear_media();
         drop(boxed);
     }
 }
 
+fn position_label(bbox: [f32; 4]) -> &'static str {
+    match position_bucket(bbox) {
+        0 => "Top-Left",
+        1 => "Top-Center",
+        2 => "Top-Right",
+        3 => "Mid-Left",
+        4 => "Center",
+        5 => "Mid-Right",
+        6 => "Bottom-Left",
+        7 => "Bottom-Center",
+        _ => "Bottom-Right",
+    }
+}
+
+fn byte_to_char_offset(text: &str, byte_off: usize) -> gint {
+    let mut b = byte_off.min(text.len());
+    while b > 0 && !text.is_char_boundary(b) {
+        b -= 1;
+    }
+    text[..b].chars().count() as gint
+}
+
+fn clear_container(container: *mut GtkWidget) {
+    // SAFETY: removes all immediate children and frees the returned GSList.
+    unsafe {
+        let children = gtk_container_get_children(container as *mut GtkContainer);
+        let mut cur = children;
+        while !cur.is_null() {
+            let child = (*cur).data as *mut GtkWidget;
+            if !child.is_null() {
+                gtk_container_remove(container as *mut GtkContainer, child);
+            }
+            cur = (*cur).next;
+        }
+        if !children.is_null() {
+            g_slist_free(children);
+        }
+    }
+}
+
+/// Builds overlay boxes strictly from query-relevant matched hits on the exact
+/// same `(file_id, chunk_id)` — never raw unqueried region/object dumps.
+fn build_overlay_boxes(m: &SearchMatch, all_matches: &[SearchMatch]) -> Vec<OverlayBox> {
+    let mut boxes = Vec::new();
+    let hit = &m.hit;
+
+    // 1. Primary focused hit bbox
+    if let Some(mb) = hit.matched_bbox {
+        let lbl = hit
+            .region_label
+            .clone()
+            .unwrap_or_else(|| "Matched region".to_string());
+        boxes.push(OverlayBox {
+            bbox: mb,
+            label: lbl,
+            score: hit.score,
+            is_primary: true,
+        });
+    }
+
+    // 2. Other query matches on this exact same frame / image / page
+    for other in all_matches {
+        if other.file_id != m.file_id
+            || other.hit.chunk_id != m.hit.chunk_id
+            || other.hit_index_in_file == m.hit_index_in_file
+        {
+            continue;
+        }
+        let Some(ob) = other.hit.matched_bbox else {
+            continue;
+        };
+        if boxes.iter().any(|b| bbox_close(b.bbox, ob)) {
+            continue;
+        }
+        let lbl = other
+            .hit
+            .region_label
+            .clone()
+            .unwrap_or_else(|| "Matched region".to_string());
+        boxes.push(OverlayBox {
+            bbox: ob,
+            label: lbl,
+            score: other.hit.score,
+            is_primary: false,
+        });
+    }
+
+    boxes
+}
+
+#[inline]
+fn bbox_close(a: [f32; 4], b: [f32; 4]) -> bool {
+    (a[0] - b[0]).abs() < 0.035
+        && (a[1] - b[1]).abs() < 0.035
+        && (a[2] - b[2]).abs() < 0.035
+        && (a[3] - b[3]).abs() < 0.035
+}
+
+fn preview_cache_key(
+    kind: PreviewKind,
+    source_path: &str,
+    visual_ref: Option<&str>,
+    start_sec: f32,
+) -> String {
+    match kind {
+        PreviewKind::Image => format!("img:{source_path}"),
+        PreviewKind::DocumentVisual => format!("doc:{source_path}:{}", visual_ref.unwrap_or("")),
+        PreviewKind::VideoStill => format!("vid:{source_path}:{}", (start_sec * 1000.0).round() as i64),
+    }
+}
+
+fn decode_preview_frame(
+    kind: PreviewKind,
+    source_path: &str,
+    visual_ref: Option<&str>,
+    start_sec: f32,
+) -> Option<BgraFrame> {
+    match kind {
+        PreviewKind::Image => {
+            let p = PathBuf::from(source_path);
+            decode_image_preview(&p, 1200, 900).ok().map(|rgb| {
+                let mut bgra = Vec::with_capacity(rgb.width * rgb.height * 4);
+                for px in rgb.data.chunks_exact(3) {
+                    bgra.push(px[2]);
+                    bgra.push(px[1]);
+                    bgra.push(px[0]);
+                    bgra.push(255);
+                }
+                BgraFrame {
+                    width: rgb.width,
+                    height: rgb.height,
+                    data: bgra,
+                }
+            })
+        }
+        PreviewKind::DocumentVisual => visual_ref.and_then(|vref| {
+            load_document_visual_bgra(source_path, vref, 1200, 900).map(|(data, width, height)| {
+                BgraFrame {
+                    width,
+                    height,
+                    data,
+                }
+            })
+        }),
+        PreviewKind::VideoStill => load_still_frame_bgra_exact(source_path, start_sec, 960, 640)
+            .map(|(data, width, height)| BgraFrame {
+                width,
+                height,
+                data,
+            }),
+    }
+}
+
+fn is_fast_sync_source(kind: PreviewKind, source_path: &str, visual_ref: Option<&str>) -> bool {
+    let eligible = match kind {
+        PreviewKind::Image => true,
+        PreviewKind::DocumentVisual => visual_ref
+            .is_some_and(|v| v.starts_with("zip_entry:") || v.starts_with("local_img:")),
+        PreviewKind::VideoStill => false,
+    };
+    if !eligible {
+        return false;
+    }
+    std::fs::metadata(source_path)
+        .map(|m| m.len() <= SYNC_PREVIEW_MAX_BYTES)
+        .unwrap_or(false)
+}
+
+/// Crops a `BgraFrame` around `bbox` (with modest padding) and downsamples to `tw×th`.
+fn make_row_thumbnail(frame: &BgraFrame, bbox: Option<[f32; 4]>, tw: usize, th: usize) -> Option<BgraFrame> {
+    if frame.width == 0 || frame.height == 0 || tw == 0 || th == 0 {
+        return None;
+    }
+    let (x0, y0, x1, y1) = match bbox {
+        Some(b) => {
+            let bw = (b[2] - b[0]).clamp(0.04, 1.0);
+            let bh = (b[3] - b[1]).clamp(0.04, 1.0);
+            let pad_x = bw * 0.14;
+            let pad_y = bh * 0.14;
+            (
+                (b[0] - pad_x).clamp(0.0, 0.96),
+                (b[1] - pad_y).clamp(0.0, 0.96),
+                (b[2] + pad_x).clamp(0.04, 1.0),
+                (b[3] + pad_y).clamp(0.04, 1.0),
+            )
+        }
+        None => (0.0, 0.0, 1.0, 1.0),
+    };
+    let sx0 = (x0 * frame.width as f32).floor() as usize;
+    let sy0 = (y0 * frame.height as f32).floor() as usize;
+    let sx1 = ((x1 * frame.width as f32).ceil() as usize).clamp(sx0 + 1, frame.width);
+    let sy1 = ((y1 * frame.height as f32).ceil() as usize).clamp(sy0 + 1, frame.height);
+    let cw = (sx1 - sx0).max(1);
+    let ch = (sy1 - sy0).max(1);
+
+    let mut out = Vec::with_capacity(tw * th * 4);
+    for dy in 0..th {
+        let sy = sy0 + (dy * ch) / th;
+        let row_off = sy.min(frame.height - 1) * frame.width * 4;
+        for dx in 0..tw {
+            let sx = sx0 + (dx * cw) / tw;
+            let off = row_off + sx.min(frame.width - 1) * 4;
+            if off + 4 <= frame.data.len() {
+                out.extend_from_slice(&frame.data[off..off + 4]);
+            } else {
+                out.extend_from_slice(&[24, 28, 36, 255]);
+            }
+        }
+    }
+    Some(BgraFrame {
+        width: tw,
+        height: th,
+        data: out,
+    })
+}
+
+fn format_location_pin(m: &SearchMatch) -> String {
+    if matches!(m.modality, Modality::Audio | Modality::Video) {
+        return format_timestamp(m.hit.start_sec);
+    }
+    if m.modality == Modality::Image {
+        if let Some(mb) = m.hit.matched_bbox {
+            return position_label(mb).to_string();
+        }
+        if let Some(rest) = m.hit.location.strip_prefix("Image ") {
+            return rest.to_string();
+        }
+    }
+    if m.modality == Modality::Document && m.hit.visual_ref.is_some() {
+        let loc = &m.hit.location;
+        if let Some(idx) = loc.find(" (Visual)") {
+            return format!("{} · Img", &loc[..idx]);
+        }
+        if loc.starts_with("Slide Image") {
+            return "Slide Img".to_string();
+        }
+        if loc.starts_with("Embedded Image") {
+            return "Embedded Img".to_string();
+        }
+        if loc.len() > 16 {
+            return "Doc Visual".to_string();
+        }
+        return loc.clone();
+    }
+    m.hit.location.clone()
+}
+
+fn format_row_evidence(m: &SearchMatch) -> String {
+    let mut parts = Vec::new();
+    if m.total_hits_in_file > 1 {
+        parts.push(format!(
+            "Hit {}/{}",
+            m.hit_index_in_file + 1,
+            m.total_hits_in_file
+        ));
+    }
+    if let Some(ref lbl) = m.hit.region_label {
+        parts.push(lbl.clone());
+    }
+    // For Image hits the spatial region is already shown in the Cobalt location slot.
+    if m.modality != Modality::Image {
+        if let Some(mb) = m.hit.matched_bbox {
+            parts.push(position_label(mb).to_string());
+        }
+    }
+    if m.modality == Modality::Document && m.hit.visual_ref.is_some() {
+        if let Some((_, asset)) = m.hit.location.split_once(" · ") {
+            parts.push(asset.to_string());
+        }
+    }
+    if parts.is_empty() {
+        m.hit.span.snippet.clone()
+    } else if m.hit.region_label.is_none() && !m.hit.span.snippet.is_empty() {
+        let mut s = parts.join(" · ");
+        s.push_str(" · ");
+        s.push_str(&m.hit.span.snippet);
+        s
+    } else {
+        parts.join(" · ")
+    }
+}
+
 impl AppState {
+    #[inline]
+    fn pal(&self) -> &'static ThemePalette {
+        palette(self.dark_mode)
+    }
+
     fn set_status(&self, msg: &str) {
         let c = cstr(msg);
         unsafe { gtk_label_set_text(self.status_lbl as *mut GtkLabel, c.as_ptr()) };
@@ -617,6 +1080,44 @@ impl AppState {
             } else {
                 CStr::from_ptr(ptr).to_string_lossy().to_string()
             }
+        }
+    }
+
+    fn toggle_theme(&mut self) {
+        self.dark_mode = !self.dark_mode;
+        self.dark_flag.set(self.dark_mode);
+        self.installed_css.replace(&build_css(self.dark_mode));
+        let lbl = if self.dark_mode { "Light" } else { "Dark" };
+        unsafe {
+            gtk_button_set_label(self.theme_btn as *mut GtkButton, cstr(lbl).as_ptr());
+            // Update reader highlight tag colors for the new polarity
+            let (p_bg, t_fg, t_bg) = reader_highlight_hex(self.dark_mode);
+            if !self.tag_passage.is_null() {
+                g_object_set(
+                    self.tag_passage as gpointer,
+                    cstr("background").as_ptr(),
+                    cstr(p_bg).as_ptr(),
+                    ptr::null::<c_char>(),
+                );
+            }
+            if !self.tag_term.is_null() {
+                g_object_set(
+                    self.tag_term as gpointer,
+                    cstr("foreground").as_ptr(),
+                    cstr(t_fg).as_ptr(),
+                    cstr("background").as_ptr(),
+                    cstr(t_bg).as_ptr(),
+                    ptr::null::<c_char>(),
+                );
+            }
+            gtk_widget_queue_draw(self.window);
+            gtk_widget_queue_draw(self.mascot_canvas);
+            gtk_widget_queue_draw(self.drop_canvas);
+            gtk_widget_queue_draw(self.visual_canvas);
+            gtk_widget_queue_draw(self.timeline_canvas);
+            gtk_widget_queue_draw(self.audio_hero_canvas);
+            gtk_widget_queue_draw(self.doc_minimap);
+            gtk_widget_queue_draw(self.result_list);
         }
     }
 
@@ -644,38 +1145,103 @@ impl AppState {
     fn finish_ingestion(&mut self, done: IngestDone) {
         self.ingesting = false;
         self.ingest_progress = None;
-        let added_files = done.files.len();
-        let added_chunks: usize = done.files.iter().map(|f| f.chunks.len()).sum();
         self.index.upsert_files(done.files);
         let _ = save_index(&self.index, &self.index_path);
-        let kb = (self.index.vector_bytes() as f32) / 1024.0;
-        self.set_status(&format!(
-            "Indexed +{added_files} files ({added_chunks} chunks) in {} ms · {kb:.1} KB quantized vectors",
-            done.elapsed_ms
-        ));
+        let _ = done.elapsed_ms;
         self.search_pulse_until = self.tick + 24;
         self.refresh_corpus_view();
+        self.set_status("");
 
         if let Some(q) = self.pending_initial_query.take() {
             let cq = cstr(&q);
             unsafe { gtk_entry_set_text(self.search_entry as *mut GtkEntry, cq.as_ptr()) };
         }
         if let Some(sel) = self.pending_initial_select.take() {
-            self.select_result_row(sel);
+            self.sync_initial_preview = true;
+            self.select_match_row(sel);
+            self.sync_initial_preview = false;
         }
     }
 
+    fn cache_preview_insert(&mut self, key: String, frame: BgraFrame) {
+        self.preview_cache_order.retain(|k| k != &key);
+        self.preview_cache_order.push_back(key.clone());
+        self.preview_cache.insert(key, frame);
+        while self.preview_cache_order.len() > PREVIEW_CACHE_MAX {
+            if let Some(oldest) = self.preview_cache_order.pop_front() {
+                self.preview_cache.remove(&oldest);
+            }
+        }
+    }
+
+    fn cache_preview_get(&mut self, key: &str) -> Option<BgraFrame> {
+        let frame = self.preview_cache.get(key)?.clone();
+        self.preview_cache_order.retain(|k| k != key);
+        self.preview_cache_order.push_back(key.to_string());
+        Some(frame)
+    }
+
+    fn update_search_clear_icon(&self, has_text: bool) {
+        unsafe {
+            if has_text {
+                let ic = cstr("edit-clear-symbolic");
+                gtk_entry_set_icon_from_icon_name(
+                    self.search_entry as *mut GtkEntry,
+                    GTK_ENTRY_ICON_SECONDARY,
+                    ic.as_ptr(),
+                );
+            } else {
+                gtk_entry_set_icon_from_icon_name(
+                    self.search_entry as *mut GtkEntry,
+                    GTK_ENTRY_ICON_SECONDARY,
+                    ptr::null(),
+                );
+            }
+        }
+    }
+
+    fn update_shortcut_hint(&self) {
+        let hint = if self.index.files.is_empty() {
+            "Ctrl+O Add files"
+        } else if self
+            .current_selected_match()
+            .is_some_and(|m| matches!(m.modality, Modality::Video | Modality::Audio))
+        {
+            "Ctrl+F Search · ↑↓ Matches · Space Play"
+        } else {
+            "Ctrl+F Search · ↑↓ Matches"
+        };
+        unsafe { gtk_label_set_text(self.shortcut_lbl as *mut GtkLabel, cstr(hint).as_ptr()) };
+    }
+
     fn refresh_corpus_view(&mut self) {
-        let (nf, nc) = self.index.counts();
-        let c_txt = cstr(&format!("{nf} files · {nc} chunks"));
+        let (nf, _nc) = self.index.counts();
+        let file_word = if nf == 1 { "file" } else { "files" };
+        let c_txt = cstr(&format!("{nf} {file_word}"));
         unsafe { gtk_label_set_text(self.counter_lbl as *mut GtkLabel, c_txt.as_ptr()) };
 
         if nf == 0 {
-            self.player.stop();
-            self.results.clear();
+            self.preview_gen = self.preview_gen.wrapping_add(1);
+            self.player.clear_media();
+            self.static_image = None;
+            self.overlay_boxes.clear();
+            self.focused_box_idx = None;
+            self.matches.clear();
             self.selected_idx = None;
+            self.modality_counts = [0; 6];
+            self.update_filter_labels(false);
+            self.update_search_clear_icon(false);
+            if !self.ingesting {
+                self.set_status("");
+            }
+            self.update_shortcut_hint();
             add_class(self.add_files_btn, "askme-btn-accent");
             unsafe {
+                gtk_label_set_text(self.search_meta_lbl as *mut GtkLabel, cstr("").as_ptr());
+                gtk_widget_set_sensitive(self.search_entry, FALSE);
+                gtk_widget_hide(self.search_bar);
+                gtk_widget_hide(self.counter_lbl);
+                gtk_widget_hide(self.filter_row);
                 gtk_widget_hide(self.clear_btn);
                 gtk_stack_set_visible_child_name(
                     self.main_stack as *mut GtkStack,
@@ -685,6 +1251,10 @@ impl AppState {
         } else {
             remove_class(self.add_files_btn, "askme-btn-accent");
             unsafe {
+                gtk_widget_set_sensitive(self.search_entry, TRUE);
+                gtk_widget_show(self.search_bar);
+                gtk_widget_show(self.counter_lbl);
+                gtk_widget_show(self.filter_row);
                 gtk_widget_show(self.clear_btn);
                 gtk_stack_set_visible_child_name(
                     self.main_stack as *mut GtkStack,
@@ -695,66 +1265,191 @@ impl AppState {
         }
     }
 
+    fn update_filter_labels(&self, show_counts: bool) {
+        let all_total: usize = self.modality_counts.iter().sum();
+        for (idx, &(m_opt, btn)) in self.filter_btns.iter().enumerate() {
+            let base = FILTER_LABELS[idx];
+            let count = match m_opt {
+                None => all_total,
+                Some(m) => self.modality_counts[m as usize],
+            };
+            let label = if show_counts {
+                format!("{base} ({count})")
+            } else {
+                base.to_string()
+            };
+            let is_active = m_opt == self.modality_filter;
+            unsafe {
+                gtk_button_set_label(btn as *mut GtkButton, cstr(&label).as_ptr());
+                if show_counts && count == 0 && !is_active {
+                    gtk_widget_hide(btn);
+                } else {
+                    gtk_widget_show(btn);
+                }
+            }
+        }
+    }
+
     fn run_search(&mut self) {
         let query = self.current_query();
-        let t0 = Instant::now();
-        self.results = self
+        let trimmed = query.trim();
+        self.update_search_clear_icon(!trimmed.is_empty());
+        let resp = self
             .index
-            .search(&query, &self.encoder, self.modality_filter, 64);
-        let us = t0.elapsed().as_micros();
+            .search_matches(trimmed, &self.encoder, self.modality_filter, 200);
 
-        if !query.trim().is_empty() {
+        self.matches = resp.matches;
+        self.modality_counts = resp.modality_counts;
+        self.total_files_matched = resp.total_files_matched;
+        self.last_elapsed_us = resp.elapsed_us;
+        self.update_filter_labels(!trimmed.is_empty());
+
+        let meta_str = format!(
+            "{} matches · {} files · {:.1} ms",
+            self.matches.len(),
+            resp.total_files_matched,
+            self.last_elapsed_us as f64 / 1000.0
+        );
+        unsafe { gtk_label_set_text(self.search_meta_lbl as *mut GtkLabel, cstr(&meta_str).as_ptr()) };
+
+        if !trimmed.is_empty() {
             self.search_pulse_until = self.tick + 16;
-            self.set_status(&format!(
-                "{} matches for \"{}\" in {:.2} ms",
-                self.results.len(),
-                query.trim(),
-                us as f64 / 1000.0
-            ));
+        }
+        if !self.ingesting {
+            self.set_status("");
         }
 
-        // Rebuild GtkListBox rows
+        // Rebuild flat clickable GtkListBox rows (with real cropped visual thumbnails when cached/fast)
+        clear_container(self.result_list);
+        let mut fresh_decodes = 0usize;
+        let mut video_thumb_decodes: HashSet<String> = HashSet::new();
+        let matches_snapshot = self.matches.clone();
         unsafe {
-            let children = gtk_container_get_children(self.result_list as *mut GtkContainer);
-            let mut cur = children;
-            while !cur.is_null() {
-                let child = (*cur).data as *mut GtkWidget;
-                gtk_container_remove(self.result_list as *mut GtkContainer, child);
-                cur = (*cur).next;
-            }
-            if !children.is_null() {
-                g_slist_free(children);
-            }
+            for m in &matches_snapshot {
+                let thumb = match m.modality {
+                    Modality::Image => {
+                        let key = preview_cache_key(PreviewKind::Image, &m.source_path, None, 0.0);
+                        let frame_opt = if let Some(f) = self.cache_preview_get(&key) {
+                            Some(f)
+                        } else if fresh_decodes < MAX_ROW_FRESH_DECODES
+                            && is_fast_sync_source(PreviewKind::Image, &m.source_path, None)
+                        {
+                            fresh_decodes += 1;
+                            let dec = decode_preview_frame(PreviewKind::Image, &m.source_path, None, 0.0);
+                            if let Some(ref f) = dec {
+                                self.cache_preview_insert(key, f.clone());
+                            }
+                            dec
+                        } else {
+                            None
+                        };
+                        frame_opt.and_then(|f| make_row_thumbnail(&f, m.hit.matched_bbox, 64, 48))
+                    }
+                    Modality::Document if m.hit.visual_ref.is_some() => {
+                        let vref = m.hit.visual_ref.as_deref();
+                        let key =
+                            preview_cache_key(PreviewKind::DocumentVisual, &m.source_path, vref, 0.0);
+                        let frame_opt = if let Some(f) = self.cache_preview_get(&key) {
+                            Some(f)
+                        } else if fresh_decodes < MAX_ROW_FRESH_DECODES
+                            && is_fast_sync_source(
+                                PreviewKind::DocumentVisual,
+                                &m.source_path,
+                                vref,
+                            )
+                        {
+                            fresh_decodes += 1;
+                            let dec = decode_preview_frame(
+                                PreviewKind::DocumentVisual,
+                                &m.source_path,
+                                vref,
+                                0.0,
+                            );
+                            if let Some(ref f) = dec {
+                                self.cache_preview_insert(key, f.clone());
+                            }
+                            dec
+                        } else {
+                            None
+                        };
+                        frame_opt.and_then(|f| make_row_thumbnail(&f, m.hit.matched_bbox, 64, 48))
+                    }
+                    Modality::Video => {
+                        let full_key = preview_cache_key(
+                            PreviewKind::VideoStill,
+                            &m.source_path,
+                            None,
+                            m.hit.start_sec,
+                        );
+                        let thumb_key = format!(
+                            "vthumb:{}:{}",
+                            m.source_path,
+                            (m.hit.start_sec * 1000.0).round() as i64
+                        );
+                        let frame_opt = if let Some(f) = self.cache_preview_get(&full_key) {
+                            Some(f)
+                        } else if let Some(f) = self.cache_preview_get(&thumb_key) {
+                            Some(f)
+                        } else if video_thumb_decodes.len() < 6
+                            && video_thumb_decodes.insert(thumb_key.clone())
+                        {
+                            let dec = load_still_frame_bgra_exact(
+                                &m.source_path,
+                                m.hit.start_sec,
+                                160,
+                                120,
+                            )
+                            .map(|(data, width, height)| BgraFrame {
+                                width,
+                                height,
+                                data,
+                            });
+                            if let Some(ref f) = dec {
+                                self.cache_preview_insert(thumb_key, f.clone());
+                            }
+                            dec
+                        } else {
+                            None
+                        };
+                        frame_opt.and_then(|f| make_row_thumbnail(&f, m.hit.matched_bbox, 64, 48))
+                    }
+                    _ => None,
+                };
 
-            for res in &self.results {
                 let row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
 
-                // Crisp pixel-art modality glyph
                 let glyph = gtk_drawing_area_new();
-                gtk_widget_set_size_request(glyph, 22, 22);
+                gtk_widget_set_size_request(glyph, 32, 24);
                 gtk_widget_set_valign(glyph, GTK_ALIGN_CENTER);
-                connect_signal(
+                let gdata = Box::into_raw(Box::new(RowGlyphData {
+                    modality: m.modality,
+                    dark_flag: Rc::clone(&self.dark_flag),
+                    thumb,
+                })) as gpointer;
+                g_signal_connect_data(
                     glyph as gpointer,
-                    "draw",
+                    cstr("draw").as_ptr(),
                     on_draw_glyph as gpointer,
-                    (res.modality as usize) as gpointer,
+                    gdata,
+                    drop_row_glyph_data as gpointer,
+                    0,
                 );
 
                 let text_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
                 let top_line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
 
-                let name_lbl = gtk_label_new(cstr(&res.display_name).as_ptr());
+                let name_lbl = gtk_label_new(cstr(&m.display_name).as_ptr());
                 add_class(name_lbl, "askme-row-title");
                 gtk_label_set_xalign(name_lbl as *mut GtkLabel, 0.0);
                 gtk_label_set_ellipsize(name_lbl as *mut GtkLabel, PANGO_ELLIPSIZE_END);
 
-                let loc_lbl = gtk_label_new(cstr(&res.best_hit.location).as_ptr());
+                let loc_lbl = gtk_label_new(cstr(&format_location_pin(m)).as_ptr());
                 add_class(loc_lbl, "askme-row-loc");
 
-                let score_str = if query.trim().is_empty() {
-                    res.modality.short_tag().to_string()
+                let score_str = if trimmed.is_empty() {
+                    m.modality.short_tag().to_string()
                 } else {
-                    format!("{}%", (res.score * 100.0).round() as i32)
+                    format!("{}%", (m.score * 100.0).round() as i32)
                 };
                 let score_lbl = gtk_label_new(cstr(&score_str).as_ptr());
                 add_class(score_lbl, "askme-row-score");
@@ -763,7 +1458,7 @@ impl AppState {
                 gtk_box_pack_start(top_line as *mut GtkBox, loc_lbl, FALSE, FALSE, 0);
                 gtk_box_pack_end(top_line as *mut GtkBox, score_lbl, FALSE, FALSE, 0);
 
-                let snip_lbl = gtk_label_new(cstr(&res.best_hit.span.snippet).as_ptr());
+                let snip_lbl = gtk_label_new(cstr(&format_row_evidence(m)).as_ptr());
                 add_class(snip_lbl, "askme-row-snippet");
                 gtk_label_set_xalign(snip_lbl as *mut GtkLabel, 0.0);
                 gtk_label_set_ellipsize(snip_lbl as *mut GtkLabel, PANGO_ELLIPSIZE_END);
@@ -778,87 +1473,252 @@ impl AppState {
             gtk_widget_show_all(self.result_list);
         }
 
-        if !self.results.is_empty() {
-            self.select_result_row(0);
-        } else {
-            self.selected_idx = None;
-            self.player.stop();
+        if !self.matches.is_empty() {
             unsafe {
-                gtk_label_set_text(
-                    self.inspector_title as *mut GtkLabel,
-                    cstr("No matching sections").as_ptr(),
+                gtk_stack_set_visible_child_name(
+                    self.left_stack as *mut GtkStack,
+                    cstr("results").as_ptr(),
                 );
+            }
+            self.select_match_row(0);
+        } else {
+            self.preview_gen = self.preview_gen.wrapping_add(1);
+            self.selected_idx = None;
+            self.player.clear_media();
+            self.static_image = None;
+            self.overlay_boxes.clear();
+            self.focused_box_idx = None;
+
+            let other_total: usize = self.modality_counts.iter().sum();
+            let title = if trimmed.is_empty() {
+                "No indexed files in this filter".to_string()
+            } else {
+                format!("No strong matches for \"{trimmed}\"")
+            };
+            let sub = if !trimmed.is_empty() && self.modality_filter.is_some() && other_total > 0 {
+                "Matches found in other filters — click All to view".to_string()
+            } else {
+                "Try a broader phrase, object label, color, or drop more files.".to_string()
+            };
+
+            unsafe {
+                gtk_label_set_text(self.empty_title_lbl as *mut GtkLabel, cstr(&title).as_ptr());
+                gtk_label_set_text(self.empty_sub_lbl as *mut GtkLabel, cstr(&sub).as_ptr());
+                gtk_stack_set_visible_child_name(
+                    self.left_stack as *mut GtkStack,
+                    cstr("empty").as_ptr(),
+                );
+                gtk_label_set_text(self.inspector_title as *mut GtkLabel, cstr(&title).as_ptr());
                 gtk_label_set_text(self.inspector_meta as *mut GtkLabel, cstr("").as_ptr());
-                gtk_label_set_text(self.inspector_reason as *mut GtkLabel, cstr("").as_ptr());
                 gtk_widget_hide(self.media_bar);
                 gtk_widget_hide(self.hit_nav_box);
+                gtk_widget_hide(self.doc_toggle_btn);
+                gtk_widget_queue_draw(self.visual_canvas);
             }
+            self.update_shortcut_hint();
         }
     }
 
-    fn select_result_row(&mut self, idx: usize) {
-        if idx >= self.results.len() {
+    fn select_match_row(&mut self, idx: usize) {
+        if idx >= self.matches.len() {
             return;
         }
+        // Guard against re-entrant double-open from `gtk_list_box_select_row`
+        self.suppress_row_select = true;
         unsafe {
-            let row = gtk_list_box_get_row_at_index(self.result_list as *mut GtkListBox, idx as gint);
+            let row =
+                gtk_list_box_get_row_at_index(self.result_list as *mut GtkListBox, idx as gint);
             if !row.is_null() {
                 gtk_list_box_select_row(self.result_list as *mut GtkListBox, row);
             }
         }
-        self.open_result_hit(idx, 0);
+        self.suppress_row_select = false;
+        self.open_match(idx, false);
     }
 
-    fn open_result_hit(&mut self, res_idx: usize, hit_idx: usize) {
-        let Some(res) = self.results.get(res_idx).cloned() else {
+    fn spawn_async_preview(
+        &mut self,
+        kind: PreviewKind,
+        source_path: String,
+        visual_ref: Option<String>,
+        start_sec: f32,
+    ) {
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let gen = self.preview_gen;
+        let key = preview_cache_key(kind, &source_path, visual_ref.as_deref(), start_sec);
+
+        // 1. Instant hit from bounded in-memory preview cache (0 ms!)
+        if let Some(frame) = self.cache_preview_get(&key) {
+            self.preview_loading = false;
+            if kind == PreviewKind::VideoStill && self.player.is_video {
+                if let Ok(mut guard) = self.player.shared.current_frame.lock() {
+                    *guard = Some(frame.clone());
+                }
+            }
+            self.static_image = Some(frame);
+            return;
+        }
+
+        // 2. Synchronous fast path for small images, embedded doc visuals, or initial `--select`
+        if self.sync_initial_preview || is_fast_sync_source(kind, &source_path, visual_ref.as_deref())
+        {
+            let frame_opt = decode_preview_frame(kind, &source_path, visual_ref.as_deref(), start_sec);
+            self.preview_loading = false;
+            if let Some(frame) = frame_opt {
+                if kind == PreviewKind::VideoStill && self.player.is_video {
+                    if let Ok(mut guard) = self.player.shared.current_frame.lock() {
+                        *guard = Some(frame.clone());
+                    }
+                }
+                self.cache_preview_insert(key, frame.clone());
+                self.static_image = Some(frame);
+            } else if kind == PreviewKind::DocumentVisual {
+                if let Some(m) = self.current_selected_match().cloned() {
+                    if !m.hit.full_text.trim().is_empty() {
+                        self.doc_show_text = true;
+                        unsafe {
+                            gtk_button_set_label(
+                                self.doc_toggle_btn as *mut GtkButton,
+                                cstr("Show Visual").as_ptr(),
+                            );
+                        }
+                        self.render_text_view(&m);
+                        self.set_status("Document visual unavailable — showing extracted text");
+                    }
+                }
+            }
+            return;
+        }
+
+        // 3. Background decode for large files / video seeking
+        let slot = Arc::clone(&self.preview_done);
+        self.preview_loading = true;
+
+        std::thread::spawn(move || {
+            let frame = decode_preview_frame(kind, &source_path, visual_ref.as_deref(), start_sec);
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(PreviewResult {
+                    gen,
+                    key,
+                    kind,
+                    frame,
+                });
+            }
+        });
+    }
+
+    fn focus_box(&mut self, idx: usize) {
+        if idx >= self.overlay_boxes.len() {
+            return;
+        }
+        self.focused_box_idx = Some(idx);
+        unsafe { gtk_widget_queue_draw(self.visual_canvas) };
+    }
+
+    fn render_text_view(&self, m: &SearchMatch) {
+        let hit = &m.hit;
+        unsafe {
+            if m.modality == Modality::Code {
+                add_class(self.text_view, "askme-reader-code");
+            } else {
+                remove_class(self.text_view, "askme-reader-code");
+            }
+            let body = cstr(&hit.full_text);
+            gtk_text_buffer_set_text(self.text_buf, body.as_ptr(), -1);
+
+            let text = &hit.full_text;
+            let p_start = byte_to_char_offset(text, hit.span.passage_start);
+            let p_end = byte_to_char_offset(text, hit.span.passage_end);
+            let mut it_s = GtkTextIter::default();
+            let mut it_e = GtkTextIter::default();
+            if p_end > p_start {
+                gtk_text_buffer_get_iter_at_offset(self.text_buf, &mut it_s, p_start);
+                gtk_text_buffer_get_iter_at_offset(self.text_buf, &mut it_e, p_end);
+                gtk_text_buffer_apply_tag_by_name(
+                    self.text_buf,
+                    cstr("passage_hl").as_ptr(),
+                    &it_s,
+                    &it_e,
+                );
+            }
+            for &(ts, te) in &hit.span.term_spans {
+                let cs = byte_to_char_offset(text, ts);
+                let ce = byte_to_char_offset(text, te);
+                if ce > cs {
+                    let mut a = GtkTextIter::default();
+                    let mut b = GtkTextIter::default();
+                    gtk_text_buffer_get_iter_at_offset(self.text_buf, &mut a, cs);
+                    gtk_text_buffer_get_iter_at_offset(self.text_buf, &mut b, ce);
+                    gtk_text_buffer_apply_tag_by_name(
+                        self.text_buf,
+                        cstr("term_hl").as_ptr(),
+                        &a,
+                        &b,
+                    );
+                }
+            }
+            gtk_text_buffer_get_iter_at_offset(self.text_buf, &mut it_s, p_start);
+            gtk_text_view_scroll_to_iter(
+                self.text_view as *mut GtkTextView,
+                &mut it_s,
+                0.08,
+                TRUE,
+                0.0,
+                0.28,
+            );
+            gtk_widget_hide(self.media_bar);
+            gtk_stack_set_visible_child_name(
+                self.preview_stack as *mut GtkStack,
+                cstr("text").as_ptr(),
+            );
+            gtk_widget_queue_draw(self.doc_minimap);
+        }
+    }
+
+    fn open_match(&mut self, idx: usize, preserve_doc_toggle: bool) {
+        let Some(m) = self.matches.get(idx).cloned() else {
             return;
         };
-        let h_idx = hit_idx.min(res.hits.len().saturating_sub(1));
-        let hit = res.hits[h_idx].clone();
 
-        self.selected_idx = Some(res_idx);
-        self.selected_hit_idx = h_idx;
-        self.salient_box = hit.salient_box;
-        self.player.stop();
+        self.selected_idx = Some(idx);
+        if !preserve_doc_toggle {
+            self.doc_show_text = false;
+        }
         self.static_image = None;
-
-        // Populate inspector header
-        let title_c = cstr(&res.display_name);
-        let meta_c = cstr(&format!(
-            "{} · {} · {}% match",
-            res.modality.short_tag(),
-            hit.location,
-            (hit.score * 100.0).round() as i32
-        ));
-        let obj_chips: String = hit
-            .objects
-            .iter()
-            .take(6)
-            .map(|o| {
-                format!(
-                    "{} {:.0}% · {} · #{}",
-                    crate::ml::detect::class_name(o.class_id),
-                    o.score * 100.0,
-                    crate::objects::color_name(o.color),
-                    o.track_id
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("  |  ");
-        let reason_text = if obj_chips.is_empty() {
-            format!("Matched cues: {}", hit.reasons.join(" · "))
+        self.preview_loading = false;
+        self.overlay_boxes = build_overlay_boxes(&m, &self.matches);
+        self.focused_box_idx = if self.overlay_boxes.is_empty() {
+            None
         } else {
-            format!("Matched cues: {}  ||  Objects: {}", hit.reasons.join(" · "), obj_chips)
+            Some(0)
         };
-        let reason_c = cstr(&reason_text);
+
+        // ALWAYS clear old media first so stale video frames never bleed across selections!
+        self.player.clear_media();
+
+        let hit = &m.hit;
+        let loc_pin = format_location_pin(&m);
+        let pos_part = hit
+            .matched_bbox
+            .map(position_label)
+            .filter(|&p| p != loc_pin)
+            .map(|p| format!(" · {p}"))
+            .unwrap_or_default();
+        let meta_line = format!(
+            "Match {}/{} · {}{} · {}%",
+            m.hit_index_in_file + 1,
+            m.total_hits_in_file.max(1),
+            loc_pin,
+            pos_part,
+            (hit.score * 100.0).round() as i32
+        );
 
         unsafe {
-            gtk_label_set_text(self.inspector_title as *mut GtkLabel, title_c.as_ptr());
-            gtk_label_set_text(self.inspector_meta as *mut GtkLabel, meta_c.as_ptr());
-            gtk_label_set_text(self.inspector_reason as *mut GtkLabel, reason_c.as_ptr());
+            gtk_label_set_text(self.inspector_title as *mut GtkLabel, cstr(&m.display_name).as_ptr());
+            gtk_label_set_text(self.inspector_meta as *mut GtkLabel, cstr(&meta_line).as_ptr());
 
-            if res.hits.len() > 1 {
-                let hc = cstr(&format!("{}/{}", h_idx + 1, res.hits.len()));
+            if m.total_hits_in_file > 1 {
+                let hc = cstr(&format!("{}/{}", m.hit_index_in_file + 1, m.total_hits_in_file));
                 gtk_label_set_text(self.hit_count_lbl as *mut GtkLabel, hc.as_ptr());
                 gtk_widget_show(self.hit_nav_box);
             } else {
@@ -866,67 +1726,25 @@ impl AppState {
             }
         }
 
-        match res.modality {
-            Modality::Text | Modality::Code | Modality::Document => {
-                unsafe {
-                    gtk_widget_hide(self.media_bar);
-                    if res.modality == Modality::Code {
-                        add_class(self.text_view, "askme-reader-code");
-                    } else {
-                        remove_class(self.text_view, "askme-reader-code");
-                    }
-                    let body = cstr(&hit.full_text);
-                    gtk_text_buffer_set_text(self.text_buf, body.as_ptr(), -1);
-
-                    // Apply passage highlight + individual matched term highlights
-                    let text = &hit.full_text;
-                    let p_start = byte_to_char_offset(text, hit.span.passage_start);
-                    let p_end = byte_to_char_offset(text, hit.span.passage_end);
-                    let mut it_s = GtkTextIter::default();
-                    let mut it_e = GtkTextIter::default();
-                    if p_end > p_start {
-                        gtk_text_buffer_get_iter_at_offset(self.text_buf, &mut it_s, p_start);
-                        gtk_text_buffer_get_iter_at_offset(self.text_buf, &mut it_e, p_end);
-                        gtk_text_buffer_apply_tag_by_name(
-                            self.text_buf,
-                            cstr("passage_hl").as_ptr(),
-                            &it_s,
-                            &it_e,
-                        );
-                    }
-                    for &(ts, te) in &hit.span.term_spans {
-                        let cs = byte_to_char_offset(text, ts);
-                        let ce = byte_to_char_offset(text, te);
-                        if ce > cs {
-                            let mut a = GtkTextIter::default();
-                            let mut b = GtkTextIter::default();
-                            gtk_text_buffer_get_iter_at_offset(self.text_buf, &mut a, cs);
-                            gtk_text_buffer_get_iter_at_offset(self.text_buf, &mut b, ce);
-                            gtk_text_buffer_apply_tag_by_name(
-                                self.text_buf,
-                                cstr("term_hl").as_ptr(),
-                                &a,
-                                &b,
-                            );
-                        }
-                    }
-
-                    // Scroll smoothly right to the matched passage!
-                    gtk_text_buffer_get_iter_at_offset(self.text_buf, &mut it_s, p_start);
-                    gtk_text_view_scroll_to_iter(
-                        self.text_view as *mut GtkTextView,
-                        &mut it_s,
-                        0.08,
-                        TRUE,
-                        0.0,
-                        0.28,
-                    );
-                    gtk_stack_set_visible_child_name(
-                        self.preview_stack as *mut GtkStack,
-                        cstr("text").as_ptr(),
-                    );
-                }
+        let has_doc_visual = m.modality == Modality::Document && hit.visual_ref.is_some();
+        let has_doc_text = !hit.full_text.trim().is_empty();
+        unsafe {
+            if has_doc_visual && has_doc_text {
+                let toggle_lbl = if self.doc_show_text {
+                    "Show Visual"
+                } else {
+                    "Show Text"
+                };
+                gtk_button_set_label(self.doc_toggle_btn as *mut GtkButton, cstr(toggle_lbl).as_ptr());
+                gtk_widget_show(self.doc_toggle_btn);
+            } else {
+                gtk_widget_hide(self.doc_toggle_btn);
             }
+        }
+
+        self.update_shortcut_hint();
+
+        match m.modality {
             Modality::Image => {
                 unsafe {
                     gtk_widget_hide(self.media_bar);
@@ -936,46 +1754,68 @@ impl AppState {
                         cstr("visual").as_ptr(),
                     );
                 }
-                let path = PathBuf::from(&res.source_path);
-                if let Ok(rgb) = decode_image_preview(&path, 800, 560) {
-                    let mut bgra = Vec::with_capacity(rgb.width * rgb.height * 4);
-                    for px in rgb.data.chunks_exact(3) {
-                        bgra.push(px[2]);
-                        bgra.push(px[1]);
-                        bgra.push(px[0]);
-                        bgra.push(255);
-                    }
-                    self.static_image = Some(BgraFrame {
-                        width: rgb.width,
-                        height: rgb.height,
-                        data: bgra,
-                    });
-                }
+                self.spawn_async_preview(PreviewKind::Image, m.source_path.clone(), None, 0.0);
                 unsafe { gtk_widget_queue_draw(self.visual_canvas) };
             }
-            Modality::Video => {
-                let path = PathBuf::from(&res.source_path);
-                // Grab crisp immediate frame at exact matched second AND start inline playback!
-                self.player.show_still_frame(&path, hit.start_sec);
-                self.player.play_from(&path, true, res.duration_sec, hit.start_sec);
+            Modality::Document if has_doc_visual && !self.doc_show_text => {
                 unsafe {
-                    gtk_widget_show(self.timeline_canvas);
-                    gtk_widget_show(self.media_bar);
-                    gtk_button_set_label(self.play_btn as *mut GtkButton, cstr("❚❚ Pause").as_ptr());
+                    gtk_widget_hide(self.media_bar);
+                    gtk_widget_hide(self.timeline_canvas);
                     gtk_stack_set_visible_child_name(
                         self.preview_stack as *mut GtkStack,
                         cstr("visual").as_ptr(),
                     );
+                }
+                self.spawn_async_preview(
+                    PreviewKind::DocumentVisual,
+                    m.source_path.clone(),
+                    hit.visual_ref.clone(),
+                    0.0,
+                );
+                unsafe { gtk_widget_queue_draw(self.visual_canvas) };
+            }
+            Modality::Text | Modality::Code | Modality::Document => {
+                self.render_text_view(&m);
+            }
+            Modality::Video => {
+                let dur = m.duration_sec.max(0.1);
+                let start = hit.start_sec.clamp(0.0, (dur - 0.05).max(0.0));
+                self.player.source_path = Some(PathBuf::from(&m.source_path));
+                self.player.is_video = true;
+                self.player.duration_sec = dur;
+                self.player.base_sec = start;
+                self.update_media_labels();
+                unsafe {
+                    gtk_widget_show(self.timeline_canvas);
+                    gtk_widget_show(self.media_bar);
+                    gtk_button_set_label(self.play_btn as *mut GtkButton, cstr("Play").as_ptr());
+                    gtk_stack_set_visible_child_name(
+                        self.preview_stack as *mut GtkStack,
+                        cstr("visual").as_ptr(),
+                    );
+                }
+                self.spawn_async_preview(
+                    PreviewKind::VideoStill,
+                    m.source_path.clone(),
+                    None,
+                    start,
+                );
+                unsafe {
                     gtk_widget_queue_draw(self.visual_canvas);
                     gtk_widget_queue_draw(self.timeline_canvas);
                 }
             }
             Modality::Audio => {
-                let path = PathBuf::from(&res.source_path);
-                self.player.play_from(&path, false, res.duration_sec, hit.start_sec);
+                let dur = m.duration_sec.max(0.1);
+                let start = hit.start_sec.clamp(0.0, (dur - 0.05).max(0.0));
+                self.player.source_path = Some(PathBuf::from(&m.source_path));
+                self.player.is_video = false;
+                self.player.duration_sec = dur;
+                self.player.base_sec = start;
+                self.update_media_labels();
                 unsafe {
                     gtk_widget_show(self.media_bar);
-                    gtk_button_set_label(self.play_btn as *mut GtkButton, cstr("❚❚ Pause").as_ptr());
+                    gtk_button_set_label(self.play_btn as *mut GtkButton, cstr("Play").as_ptr());
                     gtk_stack_set_visible_child_name(
                         self.preview_stack as *mut GtkStack,
                         cstr("audio").as_ptr(),
@@ -984,6 +1824,82 @@ impl AppState {
                 }
             }
         }
+    }
+
+    fn navigate_match_in_file(&mut self, delta: isize) {
+        let Some(cur_idx) = self.selected_idx else {
+            return;
+        };
+        let Some(cur) = self.matches.get(cur_idx) else {
+            return;
+        };
+        let file_id = cur.file_id;
+        let mut peers: Vec<(usize, usize)> = self
+            .matches
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.file_id == file_id)
+            .map(|(i, m)| (i, m.hit_index_in_file))
+            .collect();
+        if peers.len() <= 1 {
+            return;
+        }
+        peers.sort_by_key(|&(_, h)| h);
+        let pos = peers.iter().position(|&(i, _)| i == cur_idx).unwrap_or(0) as isize;
+        let n = peers.len() as isize;
+        let next_pos = (pos + delta).rem_euclid(n) as usize;
+        self.select_match_row(peers[next_pos].0);
+    }
+
+    fn doc_minimap_ticks(&self) -> (Vec<(usize, f32, bool)>, f32, f32) {
+        let Some(cur_idx) = self.selected_idx else {
+            return (Vec::new(), 0.0, 1.0);
+        };
+        let Some(cur) = self.matches.get(cur_idx) else {
+            return (Vec::new(), 0.0, 1.0);
+        };
+        let file_id = cur.file_id;
+        let file_chunks: Vec<usize> = self
+            .index
+            .chunks
+            .iter()
+            .filter(|c| c.file_id == file_id)
+            .map(|c| c.id)
+            .collect();
+        let total_chunks = file_chunks.len().max(1);
+
+        let mut ticks = Vec::new();
+        for (row_idx, m) in self.matches.iter().enumerate() {
+            if m.file_id != file_id {
+                continue;
+            }
+            let frac = if let Some(pos) = file_chunks.iter().position(|&cid| cid == m.hit.chunk_id) {
+                if total_chunks > 1 {
+                    pos as f32 / (total_chunks - 1) as f32
+                } else {
+                    0.5
+                }
+            } else if m.total_hits_in_file > 1 {
+                m.hit_index_in_file as f32 / (m.total_hits_in_file - 1) as f32
+            } else {
+                0.5
+            };
+            ticks.push((row_idx, frac, row_idx == cur_idx));
+        }
+
+        let (vs, vl) = unsafe {
+            let vadj =
+                gtk_scrolled_window_get_vadjustment(self.text_scroll as *mut GtkScrolledWindow);
+            if vadj.is_null() {
+                (0.0, 1.0)
+            } else {
+                let val = gtk_adjustment_get_value(vadj);
+                let upper = gtk_adjustment_get_upper(vadj).max(1.0);
+                let page = gtk_adjustment_get_page_size(vadj).max(1.0);
+                ((val / upper) as f32, (page / upper) as f32)
+            }
+        };
+        (ticks, vs, vl)
     }
 
     fn set_filter(&mut self, idx: usize) {
@@ -1001,15 +1917,15 @@ impl AppState {
         self.run_search();
     }
 
-    fn current_selected_result(&self) -> Option<&FileSearchResult> {
-        self.selected_idx.and_then(|i| self.results.get(i))
+    fn current_selected_match(&self) -> Option<&SearchMatch> {
+        self.selected_idx.and_then(|i| self.matches.get(i))
     }
 
     fn update_media_labels(&mut self) {
         if self.player.playing && self.player.shared.finished.load(Ordering::Relaxed) {
             self.player.stop();
             unsafe {
-                gtk_button_set_label(self.play_btn as *mut GtkButton, cstr("▶ Play").as_ptr());
+                gtk_button_set_label(self.play_btn as *mut GtkButton, cstr("Play").as_ptr());
             }
         }
         if self.player.source_path.is_some() {
@@ -1019,14 +1935,61 @@ impl AppState {
             unsafe { gtk_label_set_text(self.time_lbl as *mut GtkLabel, tc.as_ptr()) };
         }
     }
-}
 
-fn byte_to_char_offset(text: &str, byte_off: usize) -> gint {
-    let mut b = byte_off.min(text.len());
-    while b > 0 && !text.is_char_boundary(b) {
-        b -= 1;
+    fn handle_timeline_click(&mut self, w: *mut GtkWidget, x: f64, y: f64) {
+        let Some(cur) = self.current_selected_match().cloned() else {
+            return;
+        };
+        let dur = self.player.duration_sec.max(cur.duration_sec);
+        if dur <= 0.1 {
+            return;
+        }
+        let aw = unsafe { gtk_widget_get_allocated_width(w) as f64 };
+        let ah = unsafe { gtk_widget_get_allocated_height(w) as f64 };
+        let max_pin_y = if ah > 140.0 { 160.0 } else { 32.0 };
+
+        // Check clickable pinpoint marker first: jumps AND selects matching row!
+        if let Some(pin_idx) = hit_test_timeline_pin(aw, dur, &cur.file_match_times, x, y, max_pin_y)
+        {
+            let target_sec = cur.file_match_times[pin_idx];
+            if let Some((row_idx, _)) = self
+                .matches
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.file_id == cur.file_id)
+                .min_by(|(_, a), (_, b)| {
+                    (a.hit.start_sec - target_sec)
+                        .abs()
+                        .total_cmp(&(b.hit.start_sec - target_sec).abs())
+                })
+            {
+                self.select_match_row(row_idx);
+                return;
+            }
+        }
+
+        // Otherwise scrub to clicked timestamp (async still frame when video is paused)
+        let target_sec = timeline_x_to_sec(aw, dur, x);
+        if self.player.playing {
+            self.player.seek_to(target_sec);
+        } else {
+            self.player.base_sec = target_sec.clamp(0.0, (dur - 0.05).max(0.0));
+            if self.player.is_video {
+                self.spawn_async_preview(
+                    PreviewKind::VideoStill,
+                    cur.source_path,
+                    None,
+                    self.player.base_sec,
+                );
+                unsafe { gtk_widget_queue_draw(self.visual_canvas) };
+            }
+            self.update_media_labels();
+            unsafe {
+                gtk_widget_queue_draw(self.timeline_canvas);
+                gtk_widget_queue_draw(self.audio_hero_canvas);
+            }
+        }
     }
-    text[..b].chars().count() as gint
 }
 
 // --- GTK Signal Callbacks ---
@@ -1034,7 +1997,9 @@ fn byte_to_char_offset(text: &str, byte_off: usize) -> gint {
 extern "C" fn on_destroy(_w: *mut GtkWidget, data: gpointer) {
     unsafe {
         let st = &mut *(data as *mut AppState);
-        st.player.stop();
+        remove_timeout(st.timeout_id);
+        st.timeout_id = 0;
+        st.player.clear_media();
         gtk_main_quit();
     }
 }
@@ -1044,35 +2009,59 @@ extern "C" fn on_tick(data: gpointer) -> gboolean {
         let st = &mut *(data as *mut AppState);
         st.tick = st.tick.wrapping_add(1);
 
+        // Drain completed async preview load (always cache valid frames; discard stale display)
+        let preview_opt = st.preview_done.lock().ok().and_then(|mut g| g.take());
+        if let Some(res) = preview_opt {
+            if let Some(ref frame) = res.frame {
+                st.cache_preview_insert(res.key, frame.clone());
+            }
+            if res.gen == st.preview_gen {
+                st.preview_loading = false;
+                if let Some(frame) = res.frame {
+                    if res.kind == PreviewKind::VideoStill && st.player.is_video {
+                        if let Ok(mut guard) = st.player.shared.current_frame.lock() {
+                            *guard = Some(frame.clone());
+                        }
+                    }
+                    st.static_image = Some(frame);
+                    gtk_widget_queue_draw(st.visual_canvas);
+                } else if res.kind == PreviewKind::DocumentVisual {
+                    // Graceful fallback to text view if visual page couldn't be rendered
+                    if let Some(m) = st.current_selected_match().cloned() {
+                        if !m.hit.full_text.trim().is_empty() {
+                            st.doc_show_text = true;
+                            gtk_button_set_label(
+                                st.doc_toggle_btn as *mut GtkButton,
+                                cstr("Show Visual").as_ptr(),
+                            );
+                            st.render_text_view(&m);
+                            st.set_status("Document visual unavailable — showing extracted text");
+                        }
+                    }
+                } else {
+                    gtk_widget_queue_draw(st.visual_canvas);
+                }
+            }
+        }
+
         // Drain completed background ingestion
-        let finished = st
-            .ingest_done
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
+        let finished = st.ingest_done.lock().ok().and_then(|mut g| g.take());
         if let Some(done) = finished {
             st.finish_ingestion(done);
         } else if st.ingesting {
             if let Some(ref prog) = st.ingest_progress {
                 let d = prog.done_files.load(Ordering::Relaxed);
                 let tot = prog.total_files.load(Ordering::Relaxed).max(1);
-                let ch = prog.total_chunks.load(Ordering::Relaxed);
-                let cur = prog
-                    .current_label
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                st.set_status(&format!("Encoding [{d}/{tot}] ({ch} chunks) · {cur}"));
+                st.set_status(&format!("Indexing {d}/{tot}..."));
             }
         }
 
-        // Redraw active pixel animations & video/audio surfaces
         gtk_widget_queue_draw(st.mascot_canvas);
         if st.index.files.is_empty() {
             gtk_widget_queue_draw(st.drop_canvas);
         }
         st.update_media_labels();
-        if st.player.source_path.is_some() {
+        if st.player.playing && st.player.source_path.is_some() {
             if st.player.is_video {
                 gtk_widget_queue_draw(st.visual_canvas);
                 gtk_widget_queue_draw(st.timeline_canvas);
@@ -1098,7 +2087,7 @@ extern "C" fn on_draw_mascot(w: *mut GtkWidget, cr: *mut cairo_t, data: gpointer
         } else {
             MascotState::Idle
         };
-        draw_mascot(cr, aw, ah, st.tick, mstate);
+        draw_mascot(cr, aw, ah, st.tick, mstate, st.pal());
     }
     FALSE
 }
@@ -1107,8 +2096,13 @@ extern "C" fn on_draw_glyph(w: *mut GtkWidget, cr: *mut cairo_t, data: gpointer)
     unsafe {
         let aw = gtk_widget_get_allocated_width(w) as f64;
         let ah = gtk_widget_get_allocated_height(w) as f64;
-        let modality = Modality::from_u8(data as usize as u8);
-        draw_modality_glyph(cr, aw, ah, modality);
+        let g = &*(data as *const RowGlyphData);
+        let pal = palette(g.dark_flag.get());
+        if let Some(ref thumb) = g.thumb {
+            draw_thumbnail_tile(cr, aw, ah, &thumb.data, thumb.width, thumb.height, pal);
+        } else {
+            draw_modality_glyph(cr, aw, ah, g.modality, pal);
+        }
     }
     FALSE
 }
@@ -1118,23 +2112,24 @@ extern "C" fn on_draw_drop(w: *mut GtkWidget, cr: *mut cairo_t, data: gpointer) 
         let st = &*(data as *const AppState);
         let aw = gtk_widget_get_allocated_width(w) as f64;
         let ah = gtk_widget_get_allocated_height(w) as f64;
-        draw_drop_stage(cr, aw, ah, st.tick, st.drag_hover);
+        draw_drop_stage(cr, aw, ah, st.tick, st.drag_hover, st.pal());
     }
     FALSE
 }
 
 extern "C" fn on_draw_visual(w: *mut GtkWidget, cr: *mut cairo_t, data: gpointer) -> gboolean {
     unsafe {
-        let st = &*(data as *const AppState);
+        let st = &mut *(data as *mut AppState);
         let aw = gtk_widget_get_allocated_width(w) as f64;
         let ah = gtk_widget_get_allocated_height(w) as f64;
+        let pal = st.pal();
 
-        cairo_set_source_rgba(cr, BG_GROUND.0, BG_GROUND.1, BG_GROUND.2, 1.0);
+        // Neutral dark viewing matte behind rendered images/video frames
+        cairo_set_source_rgba(cr, pal.matte.0, pal.matte.1, pal.matte.2, 1.0);
         cairo_rectangle(cr, 0.0, 0.0, aw, ah);
         cairo_fill(cr);
 
-        // Video live frame OR still Image
-        let video_frame = if st.player.is_video {
+        let video_frame = if st.player.is_video && st.player.playing {
             st.player
                 .shared
                 .current_frame
@@ -1147,27 +2142,41 @@ extern "C" fn on_draw_visual(w: *mut GtkWidget, cr: *mut cairo_t, data: gpointer
 
         let frame_ref = video_frame.as_ref().or(st.static_image.as_ref());
         if let Some(frame) = frame_ref {
-            let rect = cairo_draw_bgra_fit(cr, &frame.data, frame.width, frame.height, aw, ah, 14.0);
-            // Draw crisp 1px neon frame around media
-            cairo_set_source_rgba(cr, NEON_CYAN.0, NEON_CYAN.1, NEON_CYAN.2, 0.45);
+            let rect = cairo_draw_bgra_fit(cr, &frame.data, frame.width, frame.height, aw, ah, 18.0);
+            st.last_visual_rect = rect;
+
+            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, if pal.dark { 0.16 } else { 0.12 });
             cairo_set_line_width(cr, 1.0);
             cairo_rectangle(cr, rect.0 - 0.5, rect.1 - 0.5, rect.2 + 1.0, rect.3 + 1.0);
             cairo_stroke(cr);
 
-            // Draw neural salient reticle on images (and paused video match frames)
             if !st.player.is_video || !st.player.playing {
-                draw_salient_reticle(cr, rect, st.salient_box);
-                if let Some(res) = st.current_selected_result() {
-                    if let Some(hit) = res.hits.get(st.selected_hit_idx) {
-                        if !hit.objects.is_empty() {
-                            draw_object_boxes(cr, rect, &hit.objects);
-                        }
-                    }
-                }
+                draw_pinpoint_overlays(
+                    cr,
+                    rect,
+                    Some((&frame.data, frame.width, frame.height)),
+                    &st.overlay_boxes,
+                    st.focused_box_idx,
+                    pal,
+                );
             }
         } else {
-            cairo_set_source_rgba(cr, INK_MUTED.0, INK_MUTED.1, INK_MUTED.2, 0.85);
-            cairo_text(cr, "JetBrains Mono", 12.0, false, 24.0, ah * 0.5, "Loading visual frame…");
+            st.last_visual_rect = (0.0, 0.0, 0.0, 0.0);
+            let msg = if st.preview_loading {
+                "Decoding visual preview…"
+            } else {
+                "No visual preview available"
+            };
+            cairo_set_source_rgba(cr, 0.72, 0.77, 0.84, 0.90);
+            crate::ui::ffi::cairo_text_centered(
+                cr,
+                "Nunito Sans",
+                13.0,
+                false,
+                aw * 0.5,
+                ah * 0.5,
+                msg,
+            );
         }
     }
     FALSE
@@ -1178,12 +2187,7 @@ extern "C" fn on_draw_timeline(w: *mut GtkWidget, cr: *mut cairo_t, data: gpoint
         let st = &*(data as *const AppState);
         let aw = gtk_widget_get_allocated_width(w) as f64;
         let ah = gtk_widget_get_allocated_height(w) as f64;
-        if let Some(res) = st.current_selected_result() {
-            let match_sec = res
-                .hits
-                .get(st.selected_hit_idx)
-                .map(|h| h.start_sec)
-                .unwrap_or(0.0);
+        if let Some(m) = st.current_selected_match() {
             let eq = st
                 .player
                 .shared
@@ -1195,25 +2199,18 @@ extern "C" fn on_draw_timeline(w: *mut GtkWidget, cr: *mut cairo_t, data: gpoint
                 cr,
                 aw,
                 ah,
-                &res.waveform,
-                &res.timeline_heat,
-                st.player.duration_sec.max(res.duration_sec),
+                &m.waveform,
+                &m.timeline_heat,
+                &m.tracks,
+                st.player.duration_sec.max(m.duration_sec),
                 st.player.position_sec(),
-                match_sec,
+                m.hit.start_sec,
+                &m.file_match_times,
                 &eq,
                 false,
                 st.tick,
+                st.pal(),
             );
-            if !res.tracks.is_empty() {
-                draw_track_stripes(
-                    cr,
-                    aw,
-                    ah,
-                    &res.tracks,
-                    st.player.duration_sec.max(res.duration_sec),
-                    match_sec,
-                );
-            }
         }
     }
     FALSE
@@ -1224,12 +2221,7 @@ extern "C" fn on_draw_audio_hero(w: *mut GtkWidget, cr: *mut cairo_t, data: gpoi
         let st = &*(data as *const AppState);
         let aw = gtk_widget_get_allocated_width(w) as f64;
         let ah = gtk_widget_get_allocated_height(w) as f64;
-        if let Some(res) = st.current_selected_result() {
-            let match_sec = res
-                .hits
-                .get(st.selected_hit_idx)
-                .map(|h| h.start_sec)
-                .unwrap_or(0.0);
+        if let Some(m) = st.current_selected_match() {
             let eq = st
                 .player
                 .shared
@@ -1241,51 +2233,100 @@ extern "C" fn on_draw_audio_hero(w: *mut GtkWidget, cr: *mut cairo_t, data: gpoi
                 cr,
                 aw,
                 ah,
-                &res.waveform,
-                &res.timeline_heat,
-                st.player.duration_sec.max(res.duration_sec),
+                &m.waveform,
+                &m.timeline_heat,
+                &m.tracks,
+                st.player.duration_sec.max(m.duration_sec),
                 st.player.position_sec(),
-                match_sec,
+                m.hit.start_sec,
+                &m.file_match_times,
                 &eq,
                 true,
                 st.tick,
+                st.pal(),
             );
-            if !res.tracks.is_empty() {
-                draw_track_stripes(
-                    cr,
-                    aw,
-                    ah,
-                    &res.tracks,
-                    st.player.duration_sec.max(res.duration_sec),
-                    match_sec,
-                );
-            }
         }
     }
     FALSE
 }
 
-extern "C" fn on_timeline_seek(w: *mut GtkWidget, ev: gpointer, data: gpointer) -> gboolean {
+extern "C" fn on_draw_minimap(w: *mut GtkWidget, cr: *mut cairo_t, data: gpointer) -> gboolean {
+    unsafe {
+        let st = &*(data as *const AppState);
+        let aw = gtk_widget_get_allocated_width(w) as f64;
+        let ah = gtk_widget_get_allocated_height(w) as f64;
+        let (raw_ticks, vs, vl) = st.doc_minimap_ticks();
+        let pairs: Vec<(f32, bool)> = raw_ticks.iter().map(|&(_, f, a)| (f, a)).collect();
+        draw_doc_minimap(cr, aw, ah, &pairs, vs, vl, st.pal());
+    }
+    FALSE
+}
+
+extern "C" fn on_text_scroll_changed(_adj: *mut GtkAdjustment, data: gpointer) {
+    unsafe {
+        let st = &*(data as *const AppState);
+        gtk_widget_queue_draw(st.doc_minimap);
+    }
+}
+
+extern "C" fn on_minimap_click(w: *mut GtkWidget, ev: gpointer, data: gpointer) -> gboolean {
     unsafe {
         let st = &mut *(data as *mut AppState);
-        let (x, _, btn) = read_event_button(ev);
-        if btn == 1 && st.player.duration_sec > 0.1 {
-            let aw = gtk_widget_get_allocated_width(w) as f64;
-            let frac = ((x - 12.0) / (aw - 24.0).max(1.0)).clamp(0.0, 1.0) as f32;
-            st.player.seek_to(frac * st.player.duration_sec);
+        let (_, y, btn) = read_event_button(ev);
+        if btn != 1 {
+            return FALSE;
+        }
+        let ah = gtk_widget_get_allocated_height(w) as f64;
+        let (raw_ticks, _, _) = st.doc_minimap_ticks();
+        let pairs: Vec<(f32, bool)> = raw_ticks.iter().map(|&(_, f, a)| (f, a)).collect();
+        if let Some(hit_i) = hit_test_minimap_match(ah, &pairs, y) {
+            let row_idx = raw_ticks[hit_i].0;
+            st.select_match_row(row_idx);
+            return TRUE;
+        }
+        let frac = minimap_y_to_frac(ah, y) as f64;
+        let vadj = gtk_scrolled_window_get_vadjustment(st.text_scroll as *mut GtkScrolledWindow);
+        if !vadj.is_null() {
+            let upper = gtk_adjustment_get_upper(vadj);
+            let page = gtk_adjustment_get_page_size(vadj);
+            let target = (frac * upper - page * 0.5).clamp(0.0, (upper - page).max(0.0));
+            gtk_adjustment_set_value(vadj, target);
         }
     }
     TRUE
 }
 
+extern "C" fn on_timeline_click(w: *mut GtkWidget, ev: gpointer, data: gpointer) -> gboolean {
+    unsafe {
+        let st = &mut *(data as *mut AppState);
+        let (x, y, btn) = read_event_button(ev);
+        if btn == 1 {
+            st.handle_timeline_click(w, x, y);
+            return TRUE;
+        }
+    }
+    FALSE
+}
+
 extern "C" fn on_visual_click(_w: *mut GtkWidget, ev: gpointer, data: gpointer) -> gboolean {
     unsafe {
         let st = &mut *(data as *mut AppState);
-        let (_, _, btn) = read_event_button(ev);
-        if btn == 1 && st.player.is_video {
+        let (x, y, btn) = read_event_button(ev);
+        if btn != 1 {
+            return FALSE;
+        }
+        // When paused or viewing an image/doc visual, clicking a box focuses it!
+        if (!st.player.is_video || !st.player.playing) && !st.overlay_boxes.is_empty() {
+            if let Some(idx) = hit_test_overlay_box(st.last_visual_rect, &st.overlay_boxes, x, y) {
+                st.focus_box(idx);
+                return TRUE;
+            }
+        }
+        if st.player.is_video {
             st.player.toggle_play_pause();
-            let lbl = if st.player.playing { "❚❚ Pause" } else { "▶ Play" };
+            let lbl = if st.player.playing { "Pause" } else { "Play" };
             gtk_button_set_label(st.play_btn as *mut GtkButton, cstr(lbl).as_ptr());
+            gtk_widget_queue_draw(st.visual_canvas);
         }
     }
     FALSE
@@ -1298,16 +2339,31 @@ extern "C" fn on_search_changed(_entry: *mut GtkWidget, data: gpointer) {
     }
 }
 
+extern "C" fn on_search_icon_release(
+    entry: *mut GtkEntry,
+    icon_pos: c_int,
+    _ev: gpointer,
+    _data: gpointer,
+) {
+    if icon_pos == GTK_ENTRY_ICON_SECONDARY {
+        unsafe { gtk_entry_set_text(entry, cstr("").as_ptr()) };
+    }
+}
+
 extern "C" fn on_row_selected(_list: *mut GtkWidget, row: *mut GtkListBoxRow, data: gpointer) {
     if row.is_null() {
         return;
     }
     unsafe {
+        let st = &mut *(data as *mut AppState);
+        if st.suppress_row_select {
+            return;
+        }
         let idx = gtk_list_box_row_get_index(row);
         if idx >= 0 {
-            let st = &mut *(data as *mut AppState);
-            if st.selected_idx != Some(idx as usize) {
-                st.open_result_hit(idx as usize, 0);
+            let u = idx as usize;
+            if st.selected_idx != Some(u) {
+                st.open_match(u, false);
             }
         }
     }
@@ -1390,7 +2446,9 @@ extern "C" fn on_add_folder(_btn: *mut GtkWidget, data: gpointer) {
 extern "C" fn on_clear(_btn: *mut GtkWidget, data: gpointer) {
     unsafe {
         let st = &mut *(data as *mut AppState);
-        st.player.stop();
+        st.player.clear_media();
+        st.preview_cache.clear();
+        st.preview_cache_order.clear();
         st.index.clear();
         let _ = save_index(&st.index, &st.index_path);
         st.set_status("Index cleared · Drop new files anytime");
@@ -1398,51 +2456,37 @@ extern "C" fn on_clear(_btn: *mut GtkWidget, data: gpointer) {
     }
 }
 
-extern "C" fn on_prev_hit(_btn: *mut GtkWidget, data: gpointer) {
+extern "C" fn on_toggle_theme(_btn: *mut GtkWidget, data: gpointer) {
+    unsafe {
+        (&mut *(data as *mut AppState)).toggle_theme();
+    }
+}
+
+extern "C" fn on_toggle_doc_view(_btn: *mut GtkWidget, data: gpointer) {
     unsafe {
         let st = &mut *(data as *mut AppState);
-        if let Some(r_idx) = st.selected_idx {
-            let count = st.results.get(r_idx).map(|r| r.hits.len()).unwrap_or(1);
-            let next = if st.selected_hit_idx == 0 {
-                count.saturating_sub(1)
-            } else {
-                st.selected_hit_idx - 1
-            };
-            st.open_result_hit(r_idx, next);
+        st.doc_show_text = !st.doc_show_text;
+        if let Some(idx) = st.selected_idx {
+            st.open_match(idx, true);
         }
     }
 }
 
+extern "C" fn on_prev_hit(_btn: *mut GtkWidget, data: gpointer) {
+    unsafe { (&mut *(data as *mut AppState)).navigate_match_in_file(-1) };
+}
+
 extern "C" fn on_next_hit(_btn: *mut GtkWidget, data: gpointer) {
-    unsafe {
-        let st = &mut *(data as *mut AppState);
-        if let Some(r_idx) = st.selected_idx {
-            let count = st.results.get(r_idx).map(|r| r.hits.len()).unwrap_or(1);
-            let next = (st.selected_hit_idx + 1) % count.max(1);
-            st.open_result_hit(r_idx, next);
-        }
-    }
+    unsafe { (&mut *(data as *mut AppState)).navigate_match_in_file(1) };
 }
 
 extern "C" fn on_play_toggle(_btn: *mut GtkWidget, data: gpointer) {
     unsafe {
         let st = &mut *(data as *mut AppState);
         st.player.toggle_play_pause();
-        let lbl = if st.player.playing { "❚❚ Pause" } else { "▶ Play" };
+        let lbl = if st.player.playing { "Pause" } else { "Play" };
         gtk_button_set_label(st.play_btn as *mut GtkButton, cstr(lbl).as_ptr());
-    }
-}
-
-extern "C" fn on_jump_match(_btn: *mut GtkWidget, data: gpointer) {
-    unsafe {
-        let st = &mut *(data as *mut AppState);
-        if let Some(sec) = st
-            .current_selected_result()
-            .and_then(|r| r.hits.get(st.selected_hit_idx))
-            .map(|h| h.start_sec)
-        {
-            st.player.seek_to(sec);
-        }
+        gtk_widget_queue_draw(st.visual_canvas);
     }
 }
 
@@ -1450,7 +2494,19 @@ extern "C" fn on_seek_back(_btn: *mut GtkWidget, data: gpointer) {
     unsafe {
         let st = &mut *(data as *mut AppState);
         let p = (st.player.position_sec() - 5.0).max(0.0);
-        st.player.seek_to(p);
+        if st.player.playing {
+            st.player.seek_to(p);
+        } else {
+            st.player.base_sec = p;
+            if let Some(m) = st.current_selected_match().cloned() {
+                if st.player.is_video {
+                    st.spawn_async_preview(PreviewKind::VideoStill, m.source_path, None, p);
+                }
+            }
+            st.update_media_labels();
+            gtk_widget_queue_draw(st.timeline_canvas);
+            gtk_widget_queue_draw(st.audio_hero_canvas);
+        }
     }
 }
 
@@ -1458,7 +2514,19 @@ extern "C" fn on_seek_fwd(_btn: *mut GtkWidget, data: gpointer) {
     unsafe {
         let st = &mut *(data as *mut AppState);
         let p = (st.player.position_sec() + 5.0).min(st.player.duration_sec);
-        st.player.seek_to(p);
+        if st.player.playing {
+            st.player.seek_to(p);
+        } else {
+            st.player.base_sec = p;
+            if let Some(m) = st.current_selected_match().cloned() {
+                if st.player.is_video {
+                    st.spawn_async_preview(PreviewKind::VideoStill, m.source_path, None, p);
+                }
+            }
+            st.update_media_labels();
+            gtk_widget_queue_draw(st.timeline_canvas);
+            gtk_widget_queue_draw(st.audio_hero_canvas);
+        }
     }
 }
 
@@ -1471,29 +2539,20 @@ extern "C" fn on_mute_toggle(_btn: *mut GtkWidget, data: gpointer) {
     }
 }
 
-extern "C" fn on_open_mpv(_btn: *mut GtkWidget, data: gpointer) {
-    unsafe {
-        let st = &mut *(data as *mut AppState);
-        st.player.stop();
-        gtk_button_set_label(st.play_btn as *mut GtkButton, cstr("▶ Play").as_ptr());
-        st.player.open_external_mpv();
-    }
-}
-
 extern "C" fn on_open_external_any(_btn: *mut GtkWidget, data: gpointer) {
     unsafe {
         let st = &mut *(data as *mut AppState);
-        if let Some(res) = st.current_selected_result().cloned() {
-            if matches!(res.modality, Modality::Audio | Modality::Video) {
+        if let Some(m) = st.current_selected_match().cloned() {
+            if matches!(m.modality, Modality::Audio | Modality::Video) {
                 st.player.stop();
-                gtk_button_set_label(st.play_btn as *mut GtkButton, cstr("▶ Play").as_ptr());
+                gtk_button_set_label(st.play_btn as *mut GtkButton, cstr("Play").as_ptr());
                 st.player.open_external_mpv();
             } else {
-                let _ = std::process::Command::new("xdg-open")
-                    .arg(&res.source_path)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
+                let _ = Command::new("xdg-open")
+                    .arg(&m.source_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .spawn();
             }
         }
@@ -1503,12 +2562,15 @@ extern "C" fn on_open_external_any(_btn: *mut GtkWidget, data: gpointer) {
 extern "C" fn on_key_press(_w: *mut GtkWidget, ev: gpointer, data: gpointer) -> gboolean {
     unsafe {
         let st = &mut *(data as *mut AppState);
-        let (keyval, state) = read_event_key(ev);
+        let (raw_kv, state) = read_event_key(ev);
+        // Normalize case so CapsLock never breaks shortcuts
+        let keyval = keyval_to_lower(raw_kv);
         let ctrl = (state & GDK_CONTROL_MASK) != 0;
         let shift = (state & GDK_SHIFT_MASK) != 0;
         let entry_focused = gtk_widget_has_focus(st.search_entry) != 0;
+        let text_focused = gtk_widget_has_focus(st.text_view) != 0;
 
-        if ctrl && (keyval == GDK_KEY_F || keyval == GDK_KEY_K) {
+        if ctrl && (keyval == GDK_KEY_F || keyval == GDK_KEY_K) && !st.index.files.is_empty() {
             gtk_widget_grab_focus(st.search_entry);
             gtk_editable_select_region(st.search_entry as gpointer, 0, -1);
             return TRUE;
@@ -1519,8 +2581,12 @@ extern "C" fn on_key_press(_w: *mut GtkWidget, ev: gpointer, data: gpointer) -> 
             return TRUE;
         }
         if ctrl && keyval == GDK_KEY_Q {
-            st.player.stop();
+            st.player.clear_media();
             gtk_main_quit();
+            return TRUE;
+        }
+        if !ctrl && !entry_focused && !text_focused && keyval == GDK_KEY_D {
+            st.toggle_theme();
             return TRUE;
         }
         if keyval == GDK_KEY_ESCAPE {
@@ -1528,27 +2594,32 @@ extern "C" fn on_key_press(_w: *mut GtkWidget, ev: gpointer, data: gpointer) -> 
                 gtk_entry_set_text(st.search_entry as *mut GtkEntry, cstr("").as_ptr());
             } else if st.player.playing {
                 st.player.stop();
-                gtk_button_set_label(st.play_btn as *mut GtkButton, cstr("▶ Play").as_ptr());
+                gtk_button_set_label(st.play_btn as *mut GtkButton, cstr("Play").as_ptr());
             }
             return TRUE;
         }
-        if keyval == GDK_KEY_DOWN && !st.results.is_empty() {
+        if keyval == GDK_KEY_DOWN && !text_focused && !st.matches.is_empty() {
             let next = st
                 .selected_idx
-                .map(|i| (i + 1).min(st.results.len() - 1))
+                .map(|i| (i + 1).min(st.matches.len() - 1))
                 .unwrap_or(0);
-            st.select_result_row(next);
+            st.select_match_row(next);
             return TRUE;
         }
-        if keyval == GDK_KEY_UP && !st.results.is_empty() {
+        if keyval == GDK_KEY_UP && !text_focused && !st.matches.is_empty() {
             let prev = st.selected_idx.map(|i| i.saturating_sub(1)).unwrap_or(0);
-            st.select_result_row(prev);
+            st.select_match_row(prev);
             return TRUE;
         }
-        if keyval == GDK_KEY_SPACE && !entry_focused && st.player.source_path.is_some() {
+        if keyval == GDK_KEY_SPACE
+            && !entry_focused
+            && !text_focused
+            && st.player.source_path.is_some()
+        {
             st.player.toggle_play_pause();
-            let lbl = if st.player.playing { "❚❚ Pause" } else { "▶ Play" };
+            let lbl = if st.player.playing { "Pause" } else { "Play" };
             gtk_button_set_label(st.play_btn as *mut GtkButton, cstr(lbl).as_ptr());
+            gtk_widget_queue_draw(st.visual_canvas);
             return TRUE;
         }
     }

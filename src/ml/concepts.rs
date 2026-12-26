@@ -467,17 +467,345 @@ static LEXICON: &[LexEntry] = &[
     LexEntry { stem: "physic", cluster: 82, axes: &[a(Axis::DomainScienceMath, 1.0)] },
     LexEntry { stem: "quantum", cluster: 82, axes: &[a(Axis::DomainScienceMath, 1.0)] },
     LexEntry { stem: "biolog", cluster: 82, axes: &[a(Axis::DomainScienceMath, 0.90), a(Axis::OrganicBiological, 0.75)] },
+
+    // --- MATERIALS & METALS (Clusters 90..99) ---
+    LexEntry { stem: "tinfoil", cluster: 90, axes: &[a(Axis::MonochromeMetal, 1.0), a(Axis::HighContrast, 0.65)] },
+    LexEntry { stem: "foil", cluster: 90, axes: &[a(Axis::MonochromeMetal, 1.0), a(Axis::HighContrast, 0.60)] },
+    LexEntry { stem: "aluminum", cluster: 90, axes: &[a(Axis::MonochromeMetal, 1.0), a(Axis::VehicleMachine, 0.30)] },
+    LexEntry { stem: "aluminium", cluster: 90, axes: &[a(Axis::MonochromeMetal, 1.0), a(Axis::VehicleMachine, 0.30)] },
+    LexEntry { stem: "tin", cluster: 90, axes: &[a(Axis::MonochromeMetal, 0.95)] },
+    LexEntry { stem: "metallic", cluster: 90, axes: &[a(Axis::MonochromeMetal, 0.95), a(Axis::HighContrast, 0.45)] },
+    LexEntry { stem: "chrome", cluster: 90, axes: &[a(Axis::MonochromeMetal, 1.0), a(Axis::HighContrast, 0.65)] },
+    LexEntry { stem: "steel", cluster: 90, axes: &[a(Axis::MonochromeMetal, 0.95), a(Axis::VehicleMachine, 0.35)] },
+    LexEntry { stem: "iron", cluster: 90, axes: &[a(Axis::MonochromeMetal, 0.90), a(Axis::DominantImposing, 0.35)] },
+    LexEntry { stem: "titanium", cluster: 90, axes: &[a(Axis::MonochromeMetal, 0.95)] },
+    LexEntry { stem: "platinum", cluster: 90, axes: &[a(Axis::MonochromeMetal, 0.95), a(Axis::DayBright, 0.30)] },
+    LexEntry { stem: "nickel", cluster: 90, axes: &[a(Axis::MonochromeMetal, 0.90)] },
+    LexEntry { stem: "pewter", cluster: 90, axes: &[a(Axis::MonochromeMetal, 0.90)] },
+    LexEntry { stem: "alloy", cluster: 90, axes: &[a(Axis::MonochromeMetal, 0.90)] },
+    LexEntry { stem: "stainless", cluster: 90, axes: &[a(Axis::MonochromeMetal, 0.95), a(Axis::HighContrast, 0.35)] },
+    LexEntry { stem: "metallic_foil", cluster: 90, axes: &[a(Axis::MonochromeMetal, 1.0), a(Axis::HighContrast, 0.65)] },
+    LexEntry { stem: "brass", cluster: 91, axes: &[a(Axis::ColorYellow, 0.80), a(Axis::ColorOrange, 0.45), a(Axis::MonochromeMetal, 0.35)] },
+    LexEntry { stem: "copper", cluster: 91, axes: &[a(Axis::ColorOrange, 0.85), a(Axis::ColorBrownEarth, 0.45)] },
+    LexEntry { stem: "bronz", cluster: 91, axes: &[a(Axis::ColorBrownEarth, 0.75), a(Axis::ColorOrange, 0.45)] },
+    LexEntry { stem: "golden", cluster: 91, axes: &[a(Axis::ColorYellow, 0.88), a(Axis::ColorOrange, 0.40)] },
+    LexEntry { stem: "gilt", cluster: 91, axes: &[a(Axis::ColorYellow, 0.85), a(Axis::ColorOrange, 0.35)] },
+    LexEntry { stem: "glass", cluster: 92, axes: &[a(Axis::DayBright, 0.55), a(Axis::HighContrast, 0.45), a(Axis::MonochromeMetal, 0.40)] },
+    LexEntry { stem: "crystal", cluster: 92, axes: &[a(Axis::DayBright, 0.65), a(Axis::HighContrast, 0.55), a(Axis::ColorCyan, 0.30)] },
+    LexEntry { stem: "mirror", cluster: 92, axes: &[a(Axis::HighContrast, 0.65), a(Axis::MonochromeMetal, 0.75)] },
+    LexEntry { stem: "acryl", cluster: 92, axes: &[a(Axis::DayBright, 0.45), a(Axis::DocumentTextUi, 0.25)] },
+    LexEntry { stem: "lens", cluster: 92, axes: &[a(Axis::MonochromeMetal, 0.50), a(Axis::HighContrast, 0.40)] },
+    LexEntry { stem: "prism", cluster: 92, axes: &[a(Axis::VividSaturated, 0.70), a(Axis::DayBright, 0.55)] },
+    LexEntry { stem: "quartz", cluster: 92, axes: &[a(Axis::DayBright, 0.55), a(Axis::MonochromeMetal, 0.40)] },
+    LexEntry { stem: "paper", cluster: 93, axes: &[a(Axis::DocumentTextUi, 0.90), a(Axis::DayBright, 0.50)] },
+    LexEntry { stem: "cardboard", cluster: 93, axes: &[a(Axis::ColorBrownEarth, 0.80), a(Axis::DocumentTextUi, 0.40)] },
+    LexEntry { stem: "parchment", cluster: 93, axes: &[a(Axis::ColorYellow, 0.40), a(Axis::DocumentTextUi, 0.80)] },
+    LexEntry { stem: "notebook", cluster: 93, axes: &[a(Axis::DocumentTextUi, 0.90)] },
+    LexEntry { stem: "page", cluster: 93, axes: &[a(Axis::DocumentTextUi, 0.92), a(Axis::DayBright, 0.40)] },
+    LexEntry { stem: "sheet", cluster: 93, axes: &[a(Axis::DocumentTextUi, 0.80)] },
+    LexEntry { stem: "poster", cluster: 93, axes: &[a(Axis::DocumentTextUi, 0.75), a(Axis::DomainArtMedia, 0.75)] },
+    LexEntry { stem: "flyer", cluster: 93, axes: &[a(Axis::DocumentTextUi, 0.80), a(Axis::DomainArtMedia, 0.55)] },
+    LexEntry { stem: "wooden", cluster: 94, axes: &[a(Axis::ColorBrownEarth, 0.90), a(Axis::FoliageNature, 0.30)] },
+    LexEntry { stem: "timber", cluster: 94, axes: &[a(Axis::ColorBrownEarth, 0.90), a(Axis::FoliageNature, 0.40)] },
+    LexEntry { stem: "oak", cluster: 94, axes: &[a(Axis::ColorBrownEarth, 0.85), a(Axis::FoliageNature, 0.35)] },
+    LexEntry { stem: "pine", cluster: 94, axes: &[a(Axis::FoliageNature, 0.65), a(Axis::ColorBrownEarth, 0.60)] },
+    LexEntry { stem: "bamboo", cluster: 94, axes: &[a(Axis::ColorGreen, 0.55), a(Axis::ColorBrownEarth, 0.50)] },
+    LexEntry { stem: "plywood", cluster: 94, axes: &[a(Axis::ColorBrownEarth, 0.85)] },
+    LexEntry { stem: "cork", cluster: 94, axes: &[a(Axis::ColorBrownEarth, 0.80)] },
+    LexEntry { stem: "fabric", cluster: 95, axes: &[a(Axis::HazySoft, 0.55)] },
+    LexEntry { stem: "cloth", cluster: 95, axes: &[a(Axis::HazySoft, 0.55)] },
+    LexEntry { stem: "textil", cluster: 95, axes: &[a(Axis::HazySoft, 0.55)] },
+    LexEntry { stem: "cotton", cluster: 95, axes: &[a(Axis::HazySoft, 0.60), a(Axis::DayBright, 0.35)] },
+    LexEntry { stem: "wool", cluster: 95, axes: &[a(Axis::HazySoft, 0.65)] },
+    LexEntry { stem: "silk", cluster: 95, axes: &[a(Axis::HazySoft, 0.50), a(Axis::DayBright, 0.30)] },
+    LexEntry { stem: "linen", cluster: 95, axes: &[a(Axis::HazySoft, 0.55)] },
+    LexEntry { stem: "denim", cluster: 95, axes: &[a(Axis::ColorBlue, 0.65), a(Axis::HazySoft, 0.40)] },
+    LexEntry { stem: "leather", cluster: 95, axes: &[a(Axis::ColorBrownEarth, 0.75)] },
+    LexEntry { stem: "velvet", cluster: 95, axes: &[a(Axis::HazySoft, 0.60), a(Axis::NightDark, 0.30)] },
+    LexEntry { stem: "felt", cluster: 95, axes: &[a(Axis::HazySoft, 0.60)] },
+    LexEntry { stem: "plastic", cluster: 96, axes: &[a(Axis::VividSaturated, 0.45)] },
+    LexEntry { stem: "vinyl", cluster: 96, axes: &[a(Axis::VividSaturated, 0.40)] },
+    LexEntry { stem: "rubber", cluster: 96, axes: &[a(Axis::MonochromeMetal, 0.40)] },
+    LexEntry { stem: "silicon", cluster: 96, axes: &[a(Axis::HazySoft, 0.35)] },
+    LexEntry { stem: "polymer", cluster: 96, axes: &[a(Axis::DomainScienceMath, 0.40)] },
+    LexEntry { stem: "ceramic", cluster: 97, axes: &[a(Axis::DayBright, 0.45), a(Axis::MonochromeMetal, 0.35)] },
+    LexEntry { stem: "porcelain", cluster: 97, axes: &[a(Axis::DayBright, 0.65), a(Axis::MonochromeMetal, 0.40)] },
+    LexEntry { stem: "clay", cluster: 97, axes: &[a(Axis::ColorBrownEarth, 0.75), a(Axis::ColorOrange, 0.30)] },
+    LexEntry { stem: "stone", cluster: 97, axes: &[a(Axis::MonochromeMetal, 0.70), a(Axis::ColorBrownEarth, 0.30)] },
+    LexEntry { stem: "marble", cluster: 97, axes: &[a(Axis::DayBright, 0.55), a(Axis::MonochromeMetal, 0.65)] },
+    LexEntry { stem: "granit", cluster: 97, axes: &[a(Axis::MonochromeMetal, 0.75)] },
+    LexEntry { stem: "concret", cluster: 97, axes: &[a(Axis::MonochromeMetal, 0.75), a(Axis::ArchitectureGeometric, 0.45)] },
+    LexEntry { stem: "brick", cluster: 97, axes: &[a(Axis::ColorRed, 0.55), a(Axis::ColorBrownEarth, 0.65), a(Axis::ArchitectureGeometric, 0.45)] },
+    LexEntry { stem: "liquid", cluster: 98, axes: &[a(Axis::WaterOcean, 0.80), a(Axis::ColorCyan, 0.40)] },
+    LexEntry { stem: "splash", cluster: 98, axes: &[a(Axis::WaterOcean, 0.85), a(Axis::MotionFastErratic, 0.45)] },
+    LexEntry { stem: "droplet", cluster: 98, axes: &[a(Axis::WaterOcean, 0.85), a(Axis::ColorCyan, 0.45)] },
+    LexEntry { stem: "ice", cluster: 98, axes: &[a(Axis::ColorCyan, 0.70), a(Axis::DayBright, 0.65)] },
+    LexEntry { stem: "snow", cluster: 98, axes: &[a(Axis::DayBright, 0.85), a(Axis::MonochromeMetal, 0.50)] },
+    LexEntry { stem: "glow", cluster: 99, axes: &[a(Axis::DayBright, 0.65), a(Axis::VividSaturated, 0.65), a(Axis::HighContrast, 0.55)] },
+    LexEntry { stem: "luminous", cluster: 99, axes: &[a(Axis::DayBright, 0.75), a(Axis::HighContrast, 0.50)] },
+    LexEntry { stem: "radiant", cluster: 99, axes: &[a(Axis::DayBright, 0.75), a(Axis::VividSaturated, 0.60)] },
+    LexEntry { stem: "led", cluster: 99, axes: &[a(Axis::ColorCyan, 0.45), a(Axis::VividSaturated, 0.65), a(Axis::DomainTechCode, 0.45)] },
+    LexEntry { stem: "laser", cluster: 99, axes: &[a(Axis::ColorRed, 0.50), a(Axis::HighContrast, 0.70), a(Axis::VividSaturated, 0.75)] },
+
+    // --- VISUAL FORMS, ICONS, GRAPHICS & UI (Clusters 100..109) ---
+    LexEntry { stem: "icon", cluster: 100, axes: &[a(Axis::DocumentTextUi, 0.85), a(Axis::HighContrast, 0.65), a(Axis::IsolatedSubject, 0.65), a(Axis::DomainArtMedia, 0.60)] },
+    LexEntry { stem: "badg", cluster: 100, axes: &[a(Axis::DocumentTextUi, 0.75), a(Axis::HighContrast, 0.65), a(Axis::IsolatedSubject, 0.70), a(Axis::DomainArtMedia, 0.60)] },
+    LexEntry { stem: "emblem", cluster: 100, axes: &[a(Axis::DocumentTextUi, 0.70), a(Axis::HighContrast, 0.65), a(Axis::IsolatedSubject, 0.75), a(Axis::DomainArtMedia, 0.65)] },
+    LexEntry { stem: "symbol", cluster: 100, axes: &[a(Axis::DocumentTextUi, 0.75), a(Axis::HighContrast, 0.65), a(Axis::IsolatedSubject, 0.70)] },
+    LexEntry { stem: "glyph", cluster: 100, axes: &[a(Axis::DocumentTextUi, 0.85), a(Axis::HighContrast, 0.70), a(Axis::IsolatedSubject, 0.65)] },
+    LexEntry { stem: "pictogram", cluster: 100, axes: &[a(Axis::DocumentTextUi, 0.85), a(Axis::HighContrast, 0.70)] },
+    LexEntry { stem: "favicon", cluster: 100, axes: &[a(Axis::DocumentTextUi, 0.85), a(Axis::DomainTechCode, 0.45)] },
+    LexEntry { stem: "sticker", cluster: 100, axes: &[a(Axis::IsolatedSubject, 0.70), a(Axis::DomainArtMedia, 0.70), a(Axis::VividSaturated, 0.45)] },
+    LexEntry { stem: "stamp", cluster: 100, axes: &[a(Axis::DocumentTextUi, 0.65), a(Axis::HighContrast, 0.55)] },
+    LexEntry { stem: "seal", cluster: 100, axes: &[a(Axis::HighContrast, 0.55), a(Axis::IsolatedSubject, 0.65)] },
+    LexEntry { stem: "token", cluster: 100, axes: &[a(Axis::IsolatedSubject, 0.60), a(Axis::HighContrast, 0.45)] },
+    LexEntry { stem: "avatar", cluster: 100, axes: &[a(Axis::IsolatedSubject, 0.70), a(Axis::HumanPerson, 0.45), a(Axis::DocumentTextUi, 0.55)] },
+    LexEntry { stem: "emoji", cluster: 100, axes: &[a(Axis::DomainArtMedia, 0.75), a(Axis::IsolatedSubject, 0.65), a(Axis::VividSaturated, 0.50)] },
+    LexEntry { stem: "logo", cluster: 101, axes: &[a(Axis::DocumentTextUi, 0.75), a(Axis::HighContrast, 0.70), a(Axis::IsolatedSubject, 0.75), a(Axis::DomainBusiness, 0.55), a(Axis::DomainArtMedia, 0.70)] },
+    LexEntry { stem: "crest", cluster: 101, axes: &[a(Axis::HighContrast, 0.65), a(Axis::IsolatedSubject, 0.75), a(Axis::DomainArtMedia, 0.70)] },
+    LexEntry { stem: "brand", cluster: 101, axes: &[a(Axis::DomainBusiness, 0.80), a(Axis::DocumentTextUi, 0.55)] },
+    LexEntry { stem: "monogram", cluster: 101, axes: &[a(Axis::DocumentTextUi, 0.75), a(Axis::HighContrast, 0.65)] },
+    LexEntry { stem: "insignia", cluster: 101, axes: &[a(Axis::HighContrast, 0.65), a(Axis::IsolatedSubject, 0.75)] },
+    LexEntry { stem: "mark", cluster: 101, axes: &[a(Axis::DocumentTextUi, 0.60), a(Axis::HighContrast, 0.50)] },
+    LexEntry { stem: "graphic", cluster: 102, axes: &[a(Axis::DomainArtMedia, 0.90), a(Axis::DocumentTextUi, 0.65), a(Axis::HighContrast, 0.55)] },
+    LexEntry { stem: "illustrat", cluster: 102, axes: &[a(Axis::DomainArtMedia, 0.95), a(Axis::VividSaturated, 0.45)] },
+    LexEntry { stem: "vector", cluster: 102, axes: &[a(Axis::DomainArtMedia, 0.80), a(Axis::ArchitectureGeometric, 0.55), a(Axis::HighContrast, 0.55)] },
+    LexEntry { stem: "drawing", cluster: 102, axes: &[a(Axis::DomainArtMedia, 0.90), a(Axis::DocumentTextUi, 0.45)] },
+    LexEntry { stem: "sketch", cluster: 102, axes: &[a(Axis::DomainArtMedia, 0.85), a(Axis::MonochromeMetal, 0.45)] },
+    LexEntry { stem: "cartoon", cluster: 102, axes: &[a(Axis::DomainArtMedia, 0.95), a(Axis::VividSaturated, 0.60)] },
+    LexEntry { stem: "art", cluster: 102, axes: &[a(Axis::DomainArtMedia, 1.0)] },
+    LexEntry { stem: "clipart", cluster: 102, axes: &[a(Axis::DomainArtMedia, 0.90), a(Axis::IsolatedSubject, 0.65)] },
+    LexEntry { stem: "thumbnail", cluster: 102, axes: &[a(Axis::DomainArtMedia, 0.75), a(Axis::DocumentTextUi, 0.65)] },
+    LexEntry { stem: "banner", cluster: 102, axes: &[a(Axis::DocumentTextUi, 0.80), a(Axis::DomainArtMedia, 0.65)] },
+    LexEntry { stem: "card", cluster: 102, axes: &[a(Axis::DocumentTextUi, 0.80), a(Axis::ArchitectureGeometric, 0.45)] },
+    LexEntry { stem: "diagram", cluster: 103, axes: &[a(Axis::DocumentTextUi, 0.95), a(Axis::DomainScienceMath, 0.75), a(Axis::ArchitectureGeometric, 0.65)] },
+    LexEntry { stem: "graph", cluster: 103, axes: &[a(Axis::DocumentTextUi, 0.92), a(Axis::DomainBusiness, 0.75), a(Axis::DomainScienceMath, 0.70)] },
+    LexEntry { stem: "plot", cluster: 103, axes: &[a(Axis::DocumentTextUi, 0.90), a(Axis::DomainScienceMath, 0.80)] },
+    LexEntry { stem: "table", cluster: 103, axes: &[a(Axis::DocumentTextUi, 0.92), a(Axis::ArchitectureGeometric, 0.70)] },
+    LexEntry { stem: "flowchart", cluster: 103, axes: &[a(Axis::DocumentTextUi, 0.95), a(Axis::DomainTechCode, 0.65), a(Axis::ArchitectureGeometric, 0.75)] },
+    LexEntry { stem: "timeline", cluster: 103, axes: &[a(Axis::DocumentTextUi, 0.85), a(Axis::DomainBusiness, 0.55)] },
+    LexEntry { stem: "histogram", cluster: 103, axes: &[a(Axis::DocumentTextUi, 0.90), a(Axis::DomainScienceMath, 0.80)] },
+    LexEntry { stem: "infograph", cluster: 103, axes: &[a(Axis::DocumentTextUi, 0.90), a(Axis::DomainArtMedia, 0.75)] },
+    LexEntry { stem: "blueprint", cluster: 103, axes: &[a(Axis::ColorBlue, 0.75), a(Axis::ArchitectureGeometric, 0.90), a(Axis::DocumentTextUi, 0.80)] },
+    LexEntry { stem: "map", cluster: 103, axes: &[a(Axis::DocumentTextUi, 0.80), a(Axis::DomainScienceMath, 0.45)] },
+    LexEntry { stem: "button", cluster: 104, axes: &[a(Axis::DocumentTextUi, 0.95), a(Axis::ArchitectureGeometric, 0.65)] },
+    LexEntry { stem: "ui", cluster: 104, axes: &[a(Axis::DocumentTextUi, 1.0), a(Axis::DomainTechCode, 0.70)] },
+    LexEntry { stem: "toolbar", cluster: 104, axes: &[a(Axis::DocumentTextUi, 0.95), a(Axis::DomainTechCode, 0.65)] },
+    LexEntry { stem: "menu", cluster: 104, axes: &[a(Axis::DocumentTextUi, 0.95)] },
+    LexEntry { stem: "tab", cluster: 104, axes: &[a(Axis::DocumentTextUi, 0.90)] },
+    LexEntry { stem: "widget", cluster: 104, axes: &[a(Axis::DocumentTextUi, 0.95), a(Axis::DomainTechCode, 0.65)] },
+    LexEntry { stem: "slider", cluster: 104, axes: &[a(Axis::DocumentTextUi, 0.90)] },
+    LexEntry { stem: "checkbox", cluster: 104, axes: &[a(Axis::DocumentTextUi, 0.95)] },
+    LexEntry { stem: "toggle", cluster: 104, axes: &[a(Axis::DocumentTextUi, 0.90)] },
+    LexEntry { stem: "modal", cluster: 104, axes: &[a(Axis::DocumentTextUi, 0.95)] },
+    LexEntry { stem: "dialog", cluster: 104, axes: &[a(Axis::DocumentTextUi, 0.92)] },
+    LexEntry { stem: "dashboard", cluster: 104, axes: &[a(Axis::DocumentTextUi, 0.95), a(Axis::DomainBusiness, 0.75)] },
+    LexEntry { stem: "cursor", cluster: 104, axes: &[a(Axis::DocumentTextUi, 0.85), a(Axis::DomainTechCode, 0.55)] },
+    LexEntry { stem: "sign", cluster: 105, axes: &[a(Axis::DocumentTextUi, 0.80), a(Axis::HighContrast, 0.65)] },
+    LexEntry { stem: "caution", cluster: 105, axes: &[a(Axis::UrgentWarning, 0.95), a(Axis::ColorYellow, 0.70), a(Axis::HighContrast, 0.65)] },
+    LexEntry { stem: "hazard", cluster: 105, axes: &[a(Axis::UrgentWarning, 1.0), a(Axis::ColorYellow, 0.65), a(Axis::ColorRed, 0.50)] },
+    LexEntry { stem: "stop", cluster: 105, axes: &[a(Axis::ColorRed, 0.80), a(Axis::UrgentWarning, 0.70)] },
+    LexEntry { stem: "arrow", cluster: 105, axes: &[a(Axis::DocumentTextUi, 0.75), a(Axis::HighContrast, 0.55)] },
+    LexEntry { stem: "pointer", cluster: 105, axes: &[a(Axis::DocumentTextUi, 0.75)] },
+    LexEntry { stem: "chevron", cluster: 105, axes: &[a(Axis::DocumentTextUi, 0.75), a(Axis::ArchitectureGeometric, 0.55)] },
+    LexEntry { stem: "checkmark", cluster: 105, axes: &[a(Axis::ColorGreen, 0.55), a(Axis::DocumentTextUi, 0.75)] },
+    LexEntry { stem: "cross", cluster: 105, axes: &[a(Axis::HighContrast, 0.50), a(Axis::ArchitectureGeometric, 0.40)] },
+    LexEntry { stem: "text", cluster: 106, axes: &[a(Axis::DocumentTextUi, 1.0)] },
+    LexEntry { stem: "titl", cluster: 106, axes: &[a(Axis::DocumentTextUi, 0.95), a(Axis::HighContrast, 0.45)] },
+    LexEntry { stem: "caption", cluster: 106, axes: &[a(Axis::DocumentTextUi, 0.95)] },
+    LexEntry { stem: "head", cluster: 106, axes: &[a(Axis::DocumentTextUi, 0.75)] },
+    LexEntry { stem: "heading", cluster: 106, axes: &[a(Axis::DocumentTextUi, 0.95)] },
+    LexEntry { stem: "subtitl", cluster: 106, axes: &[a(Axis::DocumentTextUi, 0.95)] },
+    LexEntry { stem: "label", cluster: 106, axes: &[a(Axis::DocumentTextUi, 0.92)] },
+    LexEntry { stem: "headline", cluster: 106, axes: &[a(Axis::DocumentTextUi, 0.95), a(Axis::HighContrast, 0.50)] },
+    LexEntry { stem: "word", cluster: 106, axes: &[a(Axis::DocumentTextUi, 0.92)] },
+    LexEntry { stem: "letter", cluster: 106, axes: &[a(Axis::DocumentTextUi, 0.90)] },
+    LexEntry { stem: "font", cluster: 106, axes: &[a(Axis::DocumentTextUi, 0.95), a(Axis::DomainArtMedia, 0.45)] },
+    LexEntry { stem: "typograph", cluster: 106, axes: &[a(Axis::DocumentTextUi, 0.95), a(Axis::DomainArtMedia, 0.65)] },
+    LexEntry { stem: "number", cluster: 106, axes: &[a(Axis::DocumentTextUi, 0.85), a(Axis::DomainScienceMath, 0.55)] },
+    LexEntry { stem: "quote", cluster: 106, axes: &[a(Axis::DocumentTextUi, 0.90)] },
+
+    // --- SHAPES & SURFACE TEXTURES (Clusters 110..118) ---
+    LexEntry { stem: "circl", cluster: 110, axes: &[a(Axis::ArchitectureGeometric, 0.45), a(Axis::IsolatedSubject, 0.55)] },
+    LexEntry { stem: "circular", cluster: 110, axes: &[a(Axis::ArchitectureGeometric, 0.45), a(Axis::IsolatedSubject, 0.55)] },
+    LexEntry { stem: "round", cluster: 110, axes: &[a(Axis::IsolatedSubject, 0.50)] },
+    LexEntry { stem: "ring", cluster: 110, axes: &[a(Axis::IsolatedSubject, 0.55), a(Axis::HighContrast, 0.40)] },
+    LexEntry { stem: "orb", cluster: 110, axes: &[a(Axis::IsolatedSubject, 0.60)] },
+    LexEntry { stem: "sphere", cluster: 110, axes: &[a(Axis::IsolatedSubject, 0.60), a(Axis::DomainScienceMath, 0.35)] },
+    LexEntry { stem: "disc", cluster: 110, axes: &[a(Axis::IsolatedSubject, 0.55)] },
+    LexEntry { stem: "oval", cluster: 110, axes: &[a(Axis::IsolatedSubject, 0.50)] },
+    LexEntry { stem: "squar", cluster: 111, axes: &[a(Axis::ArchitectureGeometric, 0.85)] },
+    LexEntry { stem: "rectangl", cluster: 111, axes: &[a(Axis::ArchitectureGeometric, 0.90)] },
+    LexEntry { stem: "rectangular", cluster: 111, axes: &[a(Axis::ArchitectureGeometric, 0.90)] },
+    LexEntry { stem: "box", cluster: 111, axes: &[a(Axis::ArchitectureGeometric, 0.85)] },
+    LexEntry { stem: "cube", cluster: 111, axes: &[a(Axis::ArchitectureGeometric, 0.90)] },
+    LexEntry { stem: "panel", cluster: 111, axes: &[a(Axis::ArchitectureGeometric, 0.80), a(Axis::DocumentTextUi, 0.55)] },
+    LexEntry { stem: "frame", cluster: 111, axes: &[a(Axis::ArchitectureGeometric, 0.75)] },
+    LexEntry { stem: "grid", cluster: 111, axes: &[a(Axis::ArchitectureGeometric, 0.90), a(Axis::DocumentTextUi, 0.55)] },
+    LexEntry { stem: "triangl", cluster: 112, axes: &[a(Axis::ArchitectureGeometric, 0.75), a(Axis::HighContrast, 0.45)] },
+    LexEntry { stem: "triangular", cluster: 112, axes: &[a(Axis::ArchitectureGeometric, 0.75), a(Axis::HighContrast, 0.45)] },
+    LexEntry { stem: "pyramid", cluster: 112, axes: &[a(Axis::ArchitectureGeometric, 0.80), a(Axis::DominantImposing, 0.45)] },
+    LexEntry { stem: "cone", cluster: 112, axes: &[a(Axis::ArchitectureGeometric, 0.65)] },
+    LexEntry { stem: "spike", cluster: 112, axes: &[a(Axis::HighContrast, 0.55), a(Axis::AngerThreat, 0.35)] },
+    LexEntry { stem: "sparkl", cluster: 113, axes: &[a(Axis::DayBright, 0.70), a(Axis::HighContrast, 0.60), a(Axis::VividSaturated, 0.50)] },
+    LexEntry { stem: "starburst", cluster: 113, axes: &[a(Axis::HighContrast, 0.75), a(Axis::VividSaturated, 0.55)] },
+    LexEntry { stem: "diamond", cluster: 113, axes: &[a(Axis::HighContrast, 0.65), a(Axis::DayBright, 0.45)] },
+    LexEntry { stem: "hexagon", cluster: 113, axes: &[a(Axis::ArchitectureGeometric, 0.80)] },
+    LexEntry { stem: "polygon", cluster: 113, axes: &[a(Axis::ArchitectureGeometric, 0.80)] },
+    LexEntry { stem: "shield", cluster: 114, axes: &[a(Axis::IsolatedSubject, 0.70), a(Axis::HighContrast, 0.55), a(Axis::DominantImposing, 0.40)] },
+    LexEntry { stem: "crown", cluster: 114, axes: &[a(Axis::ColorYellow, 0.65), a(Axis::IsolatedSubject, 0.70), a(Axis::DominantImposing, 0.45)] },
+    LexEntry { stem: "heart", cluster: 114, axes: &[a(Axis::ColorRed, 0.75), a(Axis::JoyPositive, 0.65), a(Axis::IsolatedSubject, 0.60)] },
+    LexEntry { stem: "crinkl", cluster: 115, axes: &[a(Axis::HighContrast, 0.70), a(Axis::MonochromeMetal, 0.55)] },
+    LexEntry { stem: "crumpl", cluster: 115, axes: &[a(Axis::HighContrast, 0.65), a(Axis::MonochromeMetal, 0.50)] },
+    LexEntry { stem: "facet", cluster: 115, axes: &[a(Axis::HighContrast, 0.70), a(Axis::ArchitectureGeometric, 0.45)] },
+    LexEntry { stem: "wrinkl", cluster: 115, axes: &[a(Axis::HighContrast, 0.50)] },
+    LexEntry { stem: "creased", cluster: 115, axes: &[a(Axis::HighContrast, 0.55)] },
+    LexEntry { stem: "textur", cluster: 115, axes: &[a(Axis::HighContrast, 0.40)] },
+    LexEntry { stem: "rough", cluster: 115, axes: &[a(Axis::HighContrast, 0.45), a(Axis::HarshAggressiveSound, 0.30)] },
+    LexEntry { stem: "jagged", cluster: 115, axes: &[a(Axis::HighContrast, 0.65), a(Axis::AngerThreat, 0.35)] },
+    LexEntry { stem: "shiny", cluster: 116, axes: &[a(Axis::DayBright, 0.60), a(Axis::HighContrast, 0.65), a(Axis::MonochromeMetal, 0.55)] },
+    LexEntry { stem: "reflect", cluster: 116, axes: &[a(Axis::DayBright, 0.55), a(Axis::HighContrast, 0.60), a(Axis::MonochromeMetal, 0.60)] },
+    LexEntry { stem: "glossy", cluster: 116, axes: &[a(Axis::DayBright, 0.55), a(Axis::HighContrast, 0.55), a(Axis::VividSaturated, 0.40)] },
+    LexEntry { stem: "polished", cluster: 116, axes: &[a(Axis::MonochromeMetal, 0.70), a(Axis::HighContrast, 0.50)] },
+    LexEntry { stem: "chrome-like", cluster: 116, axes: &[a(Axis::MonochromeMetal, 0.90), a(Axis::HighContrast, 0.60)] },
+    LexEntry { stem: "gleam", cluster: 116, axes: &[a(Axis::DayBright, 0.60), a(Axis::HighContrast, 0.60)] },
+    LexEntry { stem: "shimmer", cluster: 116, axes: &[a(Axis::DayBright, 0.55), a(Axis::HighContrast, 0.55)] },
+    LexEntry { stem: "matte", cluster: 117, axes: &[a(Axis::HazySoft, 0.55)] },
+    LexEntry { stem: "brushed", cluster: 117, axes: &[a(Axis::MonochromeMetal, 0.80)] },
+    LexEntry { stem: "dull", cluster: 117, axes: &[a(Axis::HazySoft, 0.50), a(Axis::MonochromeMetal, 0.45)] },
+    LexEntry { stem: "smooth", cluster: 117, axes: &[a(Axis::HazySoft, 0.55), a(Axis::LowArousalCalm, 0.35)] },
+    LexEntry { stem: "slim", cluster: 118, axes: &[a(Axis::IsolatedSubject, 0.40)] },
+    LexEntry { stem: "tall", cluster: 118, axes: &[a(Axis::DominantImposing, 0.40)] },
+    LexEntry { stem: "narrow", cluster: 118, axes: &[a(Axis::ArchitectureGeometric, 0.35)] },
+    LexEntry { stem: "wide", cluster: 118, axes: &[a(Axis::ArchitectureGeometric, 0.35)] },
+
+    // --- KITCHEN, CULINARY & EVERYDAY ITEMS (Clusters 120..132) ---
+    LexEntry { stem: "kitchen", cluster: 120, axes: &[a(Axis::IndoorArtificial, 0.80), a(Axis::DomainPeopleLife, 0.65)] },
+    LexEntry { stem: "utensil", cluster: 120, axes: &[a(Axis::MonochromeMetal, 0.70), a(Axis::DomainPeopleLife, 0.60)] },
+    LexEntry { stem: "cutleri", cluster: 120, axes: &[a(Axis::MonochromeMetal, 0.85), a(Axis::DomainPeopleLife, 0.60)] },
+    LexEntry { stem: "cook", cluster: 120, axes: &[a(Axis::DomainPeopleLife, 0.70), a(Axis::FireFlame, 0.35)] },
+    LexEntry { stem: "chef", cluster: 120, axes: &[a(Axis::HumanPerson, 0.75), a(Axis::DomainPeopleLife, 0.75)] },
+    LexEntry { stem: "pan", cluster: 120, axes: &[a(Axis::MonochromeMetal, 0.80), a(Axis::DomainPeopleLife, 0.55)] },
+    LexEntry { stem: "skillet", cluster: 120, axes: &[a(Axis::MonochromeMetal, 0.80), a(Axis::NightDark, 0.30)] },
+    LexEntry { stem: "pot", cluster: 120, axes: &[a(Axis::MonochromeMetal, 0.75), a(Axis::DomainPeopleLife, 0.50)] },
+    LexEntry { stem: "knife", cluster: 120, axes: &[a(Axis::MonochromeMetal, 0.85), a(Axis::HighContrast, 0.45)] },
+    LexEntry { stem: "fork", cluster: 120, axes: &[a(Axis::MonochromeMetal, 0.85), a(Axis::DomainPeopleLife, 0.50)] },
+    LexEntry { stem: "spoon", cluster: 120, axes: &[a(Axis::MonochromeMetal, 0.85), a(Axis::DomainPeopleLife, 0.50)] },
+    LexEntry { stem: "spatula", cluster: 120, axes: &[a(Axis::MonochromeMetal, 0.75), a(Axis::DomainPeopleLife, 0.50)] },
+    LexEntry { stem: "whisk", cluster: 120, axes: &[a(Axis::MonochromeMetal, 0.80), a(Axis::DomainPeopleLife, 0.50)] },
+    LexEntry { stem: "ladle", cluster: 120, axes: &[a(Axis::MonochromeMetal, 0.80)] },
+    LexEntry { stem: "tongs", cluster: 120, axes: &[a(Axis::MonochromeMetal, 0.80)] },
+    LexEntry { stem: "kettle", cluster: 120, axes: &[a(Axis::MonochromeMetal, 0.80), a(Axis::WaterOcean, 0.30)] },
+    LexEntry { stem: "oven", cluster: 120, axes: &[a(Axis::IndoorArtificial, 0.75), a(Axis::FireFlame, 0.45)] },
+    LexEntry { stem: "stove", cluster: 120, axes: &[a(Axis::IndoorArtificial, 0.75), a(Axis::FireFlame, 0.50)] },
+    LexEntry { stem: "mug", cluster: 121, axes: &[a(Axis::IndoorArtificial, 0.55), a(Axis::DomainPeopleLife, 0.65)] },
+    LexEntry { stem: "cup", cluster: 121, axes: &[a(Axis::IndoorArtificial, 0.50), a(Axis::DomainPeopleLife, 0.60)] },
+    LexEntry { stem: "plate", cluster: 121, axes: &[a(Axis::DayBright, 0.45), a(Axis::DomainPeopleLife, 0.60)] },
+    LexEntry { stem: "bowl", cluster: 121, axes: &[a(Axis::DomainPeopleLife, 0.60)] },
+    LexEntry { stem: "bottle", cluster: 121, axes: &[a(Axis::IsolatedSubject, 0.55), a(Axis::DomainPeopleLife, 0.50)] },
+    LexEntry { stem: "jar", cluster: 121, axes: &[a(Axis::IsolatedSubject, 0.50), a(Axis::DomainPeopleLife, 0.50)] },
+    LexEntry { stem: "tray", cluster: 121, axes: &[a(Axis::MonochromeMetal, 0.60), a(Axis::ArchitectureGeometric, 0.40)] },
+    LexEntry { stem: "coffee", cluster: 122, axes: &[a(Axis::ColorBrownEarth, 0.80), a(Axis::DomainPeopleLife, 0.70)] },
+    LexEntry { stem: "tea", cluster: 122, axes: &[a(Axis::LowArousalCalm, 0.45), a(Axis::DomainPeopleLife, 0.60)] },
+    LexEntry { stem: "bread", cluster: 122, axes: &[a(Axis::ColorBrownEarth, 0.70), a(Axis::ColorYellow, 0.40), a(Axis::DomainPeopleLife, 0.65)] },
+    LexEntry { stem: "pizza", cluster: 122, axes: &[a(Axis::ColorOrange, 0.70), a(Axis::ColorRed, 0.50), a(Axis::DomainPeopleLife, 0.70)] },
+    LexEntry { stem: "fruit", cluster: 122, axes: &[a(Axis::VividSaturated, 0.65), a(Axis::OrganicBiological, 0.65)] },
+    LexEntry { stem: "apple", cluster: 122, axes: &[a(Axis::ColorRed, 0.75), a(Axis::OrganicBiological, 0.60)] },
+    LexEntry { stem: "banana", cluster: 122, axes: &[a(Axis::ColorYellow, 0.90), a(Axis::OrganicBiological, 0.55)] },
+    LexEntry { stem: "cake", cluster: 122, axes: &[a(Axis::JoyPositive, 0.55), a(Axis::DomainPeopleLife, 0.70)] },
+    LexEntry { stem: "food", cluster: 122, axes: &[a(Axis::OrganicBiological, 0.55), a(Axis::DomainPeopleLife, 0.80)] },
+    LexEntry { stem: "meal", cluster: 122, axes: &[a(Axis::DomainPeopleLife, 0.80)] },
+    LexEntry { stem: "soup", cluster: 122, axes: &[a(Axis::ColorOrange, 0.45), a(Axis::DomainPeopleLife, 0.65)] },
+    LexEntry { stem: "salad", cluster: 122, axes: &[a(Axis::ColorGreen, 0.85), a(Axis::OrganicBiological, 0.70)] },
+    LexEntry { stem: "mustache", cluster: 123, axes: &[a(Axis::HumanPerson, 0.65), a(Axis::IsolatedSubject, 0.55)] },
+    LexEntry { stem: "beard", cluster: 123, axes: &[a(Axis::HumanPerson, 0.70)] },
+    LexEntry { stem: "hat", cluster: 123, axes: &[a(Axis::HumanPerson, 0.60), a(Axis::DomainPeopleLife, 0.60)] },
+    LexEntry { stem: "glasses", cluster: 123, axes: &[a(Axis::HumanPerson, 0.55), a(Axis::MonochromeMetal, 0.45)] },
+    LexEntry { stem: "shoe", cluster: 123, axes: &[a(Axis::DomainPeopleLife, 0.65)] },
+    LexEntry { stem: "shirt", cluster: 123, axes: &[a(Axis::DomainPeopleLife, 0.65)] },
+    LexEntry { stem: "jacket", cluster: 123, axes: &[a(Axis::DomainPeopleLife, 0.65)] },
+    LexEntry { stem: "watch", cluster: 123, axes: &[a(Axis::MonochromeMetal, 0.60), a(Axis::DomainPeopleLife, 0.55)] },
+    LexEntry { stem: "key", cluster: 124, axes: &[a(Axis::MonochromeMetal, 0.80), a(Axis::IsolatedSubject, 0.60)] },
+    LexEntry { stem: "lock", cluster: 124, axes: &[a(Axis::MonochromeMetal, 0.75), a(Axis::IsolatedSubject, 0.55)] },
+    LexEntry { stem: "gear", cluster: 124, axes: &[a(Axis::MonochromeMetal, 0.85), a(Axis::VehicleMachine, 0.60), a(Axis::DomainTechCode, 0.45)] },
+    LexEntry { stem: "wrench", cluster: 124, axes: &[a(Axis::MonochromeMetal, 0.90), a(Axis::VehicleMachine, 0.45)] },
+    LexEntry { stem: "hammer", cluster: 124, axes: &[a(Axis::MonochromeMetal, 0.80), a(Axis::ColorBrownEarth, 0.40)] },
+    LexEntry { stem: "screw", cluster: 124, axes: &[a(Axis::MonochromeMetal, 0.85)] },
+    LexEntry { stem: "nail", cluster: 124, axes: &[a(Axis::MonochromeMetal, 0.80)] },
+    LexEntry { stem: "bolt", cluster: 124, axes: &[a(Axis::MonochromeMetal, 0.85)] },
+    LexEntry { stem: "tool", cluster: 124, axes: &[a(Axis::MonochromeMetal, 0.80)] },
+    LexEntry { stem: "bulb", cluster: 125, axes: &[a(Axis::DayBright, 0.80), a(Axis::ColorYellow, 0.60), a(Axis::IsolatedSubject, 0.55)] },
+    LexEntry { stem: "lamp", cluster: 125, axes: &[a(Axis::DayBright, 0.70), a(Axis::IndoorArtificial, 0.70)] },
+    LexEntry { stem: "light", cluster: 125, axes: &[a(Axis::DayBright, 0.80)] },
+    LexEntry { stem: "candle", cluster: 125, axes: &[a(Axis::FireFlame, 0.70), a(Axis::ColorOrange, 0.65)] },
+    LexEntry { stem: "camera", cluster: 126, axes: &[a(Axis::DomainArtMedia, 0.80), a(Axis::DomainTechCode, 0.55), a(Axis::MonochromeMetal, 0.55)] },
+    LexEntry { stem: "folder", cluster: 126, axes: &[a(Axis::DocumentTextUi, 0.85), a(Axis::ColorYellow, 0.40)] },
+    LexEntry { stem: "envelop", cluster: 126, axes: &[a(Axis::DocumentTextUi, 0.80), a(Axis::IsolatedSubject, 0.55)] },
+    LexEntry { stem: "mail", cluster: 126, axes: &[a(Axis::DocumentTextUi, 0.80)] },
+    LexEntry { stem: "clock", cluster: 126, axes: &[a(Axis::IsolatedSubject, 0.60), a(Axis::ArchitectureGeometric, 0.45)] },
+    LexEntry { stem: "calendar", cluster: 126, axes: &[a(Axis::DocumentTextUi, 0.85), a(Axis::DomainBusiness, 0.50)] },
+    LexEntry { stem: "book", cluster: 126, axes: &[a(Axis::DocumentTextUi, 0.85), a(Axis::DomainPeopleLife, 0.50)] },
+    LexEntry { stem: "phone", cluster: 127, axes: &[a(Axis::DomainTechCode, 0.75), a(Axis::DocumentTextUi, 0.70), a(Axis::VehicleMachine, 0.25)] },
+    LexEntry { stem: "smartphon", cluster: 127, axes: &[a(Axis::DomainTechCode, 0.85), a(Axis::DocumentTextUi, 0.80)] },
+    LexEntry { stem: "laptop", cluster: 127, axes: &[a(Axis::DomainTechCode, 0.90), a(Axis::DocumentTextUi, 0.80), a(Axis::MonochromeMetal, 0.50)] },
+    LexEntry { stem: "computer", cluster: 127, axes: &[a(Axis::DomainTechCode, 0.95), a(Axis::DocumentTextUi, 0.80)] },
+    LexEntry { stem: "monitor", cluster: 127, axes: &[a(Axis::DomainTechCode, 0.80), a(Axis::DocumentTextUi, 0.85)] },
+    LexEntry { stem: "keyboard", cluster: 127, axes: &[a(Axis::DomainTechCode, 0.80), a(Axis::ArchitectureGeometric, 0.60)] },
+    LexEntry { stem: "mouse", cluster: 127, axes: &[a(Axis::DomainTechCode, 0.65)] },
+    LexEntry { stem: "chip", cluster: 127, axes: &[a(Axis::DomainTechCode, 0.95), a(Axis::ArchitectureGeometric, 0.65)] },
+    LexEntry { stem: "circuit", cluster: 127, axes: &[a(Axis::DomainTechCode, 0.90), a(Axis::ArchitectureGeometric, 0.70)] },
+    LexEntry { stem: "robot", cluster: 127, axes: &[a(Axis::DomainTechCode, 0.85), a(Axis::MonochromeMetal, 0.75)] },
+    LexEntry { stem: "microphon", cluster: 127, axes: &[a(Axis::HumanSpeech, 0.70), a(Axis::MonochromeMetal, 0.55)] },
+    LexEntry { stem: "headphon", cluster: 127, axes: &[a(Axis::MusicMelodic, 0.75), a(Axis::MonochromeMetal, 0.45)] },
+    LexEntry { stem: "speaker", cluster: 127, axes: &[a(Axis::LoudIntense, 0.55), a(Axis::MusicMelodic, 0.55)] },
+    LexEntry { stem: "battery", cluster: 127, axes: &[a(Axis::DomainTechCode, 0.65), a(Axis::MonochromeMetal, 0.50)] },
+    LexEntry { stem: "chair", cluster: 128, axes: &[a(Axis::IndoorArtificial, 0.80), a(Axis::ArchitectureGeometric, 0.55)] },
+    LexEntry { stem: "desk", cluster: 128, axes: &[a(Axis::IndoorArtificial, 0.85), a(Axis::ArchitectureGeometric, 0.65)] },
+    LexEntry { stem: "sofa", cluster: 128, axes: &[a(Axis::IndoorArtificial, 0.85), a(Axis::HazySoft, 0.45)] },
+    LexEntry { stem: "bed", cluster: 128, axes: &[a(Axis::IndoorArtificial, 0.85), a(Axis::HazySoft, 0.50)] },
+    LexEntry { stem: "door", cluster: 128, axes: &[a(Axis::ArchitectureGeometric, 0.80), a(Axis::IndoorArtificial, 0.65)] },
+    LexEntry { stem: "window", cluster: 128, axes: &[a(Axis::ArchitectureGeometric, 0.85), a(Axis::DayBright, 0.45)] },
+    LexEntry { stem: "wall", cluster: 128, axes: &[a(Axis::ArchitectureGeometric, 0.85)] },
+    LexEntry { stem: "floor", cluster: 128, axes: &[a(Axis::ArchitectureGeometric, 0.80)] },
+    LexEntry { stem: "shelf", cluster: 128, axes: &[a(Axis::ArchitectureGeometric, 0.80), a(Axis::IndoorArtificial, 0.65)] },
+    LexEntry { stem: "bicycl", cluster: 129, axes: &[a(Axis::VehicleMachine, 0.85), a(Axis::MonochromeMetal, 0.50)] },
+    LexEntry { stem: "bike", cluster: 129, axes: &[a(Axis::VehicleMachine, 0.85)] },
+    LexEntry { stem: "motorcycl", cluster: 129, axes: &[a(Axis::VehicleMachine, 0.95), a(Axis::MechanicalHum, 0.70)] },
+    LexEntry { stem: "bus", cluster: 129, axes: &[a(Axis::VehicleMachine, 0.95), a(Axis::ArchitectureGeometric, 0.40)] },
+    LexEntry { stem: "boat", cluster: 129, axes: &[a(Axis::VehicleMachine, 0.80), a(Axis::WaterOcean, 0.75)] },
+    LexEntry { stem: "ship", cluster: 129, axes: &[a(Axis::VehicleMachine, 0.85), a(Axis::WaterOcean, 0.80), a(Axis::DominantImposing, 0.50)] },
+    LexEntry { stem: "rocket", cluster: 129, axes: &[a(Axis::VehicleMachine, 0.90), a(Axis::FireFlame, 0.70), a(Axis::SkyCelestial, 0.75)] },
+    LexEntry { stem: "drone", cluster: 129, axes: &[a(Axis::VehicleMachine, 0.80), a(Axis::SkyCelestial, 0.65), a(Axis::DomainTechCode, 0.55)] },
+    LexEntry { stem: "planet", cluster: 130, axes: &[a(Axis::SkyCelestial, 1.0), a(Axis::NightDark, 0.65)] },
+    LexEntry { stem: "space", cluster: 130, axes: &[a(Axis::SkyCelestial, 0.95), a(Axis::NightDark, 0.85)] },
+    LexEntry { stem: "galaxy", cluster: 130, axes: &[a(Axis::SkyCelestial, 1.0), a(Axis::NightDark, 0.90), a(Axis::ColorVioletNeon, 0.55)] },
+    LexEntry { stem: "nebula", cluster: 130, axes: &[a(Axis::SkyCelestial, 0.95), a(Axis::ColorVioletNeon, 0.75), a(Axis::VividSaturated, 0.75)] },
+    LexEntry { stem: "desert", cluster: 131, axes: &[a(Axis::ColorYellow, 0.65), a(Axis::ColorOrange, 0.55), a(Axis::DayBright, 0.75)] },
+    LexEntry { stem: "sand", cluster: 131, axes: &[a(Axis::ColorYellow, 0.65), a(Axis::ColorBrownEarth, 0.40)] },
+    LexEntry { stem: "canyon", cluster: 131, axes: &[a(Axis::ColorBrownEarth, 0.80), a(Axis::ColorOrange, 0.60), a(Axis::DominantImposing, 0.55)] },
+    LexEntry { stem: "bridge", cluster: 132, axes: &[a(Axis::ArchitectureGeometric, 0.95), a(Axis::MonochromeMetal, 0.45)] },
+    LexEntry { stem: "tower", cluster: 132, axes: &[a(Axis::ArchitectureGeometric, 0.95), a(Axis::DominantImposing, 0.60)] },
+    LexEntry { stem: "castle", cluster: 132, axes: &[a(Axis::ArchitectureGeometric, 0.90), a(Axis::DominantImposing, 0.65)] },
+    LexEntry { stem: "statue", cluster: 132, axes: &[a(Axis::MonochromeMetal, 0.60), a(Axis::DominantImposing, 0.55), a(Axis::DomainArtMedia, 0.65)] },
+    LexEntry { stem: "photo", cluster: 133, axes: &[a(Axis::DomainArtMedia, 0.70)] },
+    LexEntry { stem: "pictur", cluster: 133, axes: &[a(Axis::DomainArtMedia, 0.70)] },
+    LexEntry { stem: "imag", cluster: 133, axes: &[a(Axis::DomainArtMedia, 0.65)] },
+    LexEntry { stem: "scene", cluster: 133, axes: &[a(Axis::DomainArtMedia, 0.50)] },
+    LexEntry { stem: "video", cluster: 133, axes: &[a(Axis::DomainArtMedia, 0.65)] },
+    LexEntry { stem: "movie", cluster: 133, axes: &[a(Axis::DomainArtMedia, 0.75)] },
+    LexEntry { stem: "clip", cluster: 133, axes: &[a(Axis::DomainArtMedia, 0.55)] },
 ];
 
 /// Common English stopwords filtered during facet decomposition (kept for phrase context).
+/// MUST remain strictly sorted in ASCII ascending order for `binary_search`.
 static STOPWORDS: &[&str] = &[
-    "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "for",
-    "from", "had", "has", "have", "he", "her", "his", "i", "in", "into", "is",
-    "it", "its", "of", "on", "or", "she", "some", "that", "the", "their",
-    "them", "there", "they", "this", "to", "was", "we", "were", "where",
-    "which", "who", "with", "would", "you", "your", "about", "like", "just",
-    "maybe", "possibly", "looking", "look", "looks", "moment", "section",
-    "part", "file", "files", "something", "someone", "sound", "sounds",
+    "a", "about", "an", "and", "are", "as", "at", "be", "been", "being", "by",
+    "file", "files", "for", "from", "had", "has", "have", "he", "her", "his",
+    "i", "in", "into", "is", "it", "its", "just", "like", "look", "looking",
+    "looks", "maybe", "moment", "of", "on", "or", "part", "possibly", "section",
+    "she", "some", "someone", "something", "sound", "sounds", "that", "the",
+    "their", "them", "there", "they", "this", "to", "was", "we", "were",
+    "where", "which", "who", "with", "would", "you", "your",
 ];
 
 static NEGATORS: &[&str] = &["not", "no", "never", "without", "non", "isnt", "arent", "dont"];
@@ -485,7 +813,7 @@ static INTENSIFIERS: &[&str] = &["very", "too", "extremely", "super", "really", 
 
 /// Returns `true` if `word` is a low-information stopword.
 pub fn is_stopword(word: &str) -> bool {
-    STOPWORDS.binary_search(&word).is_ok() || STOPWORDS.contains(&word)
+    STOPWORDS.binary_search(&word).is_ok()
 }
 
 /// Returns `true` if `word` negates the following concept.
@@ -795,4 +1123,303 @@ pub fn explain_perceptual_match(
         .take(max_tags)
         .map(|(idx, _)| Axis::label(idx).to_string())
         .collect()
+}
+
+/// Target region-attribute specification synthesized from decomposed query facets
+/// for matching against `VisualRegion` descriptors (`AskMe-PatchNet` 32 attributes).
+#[derive(Clone, Debug, Default)]
+pub struct PatchQueryTarget {
+    /// Per-attribute target importance weights in `[0, 1]`.
+    pub weights: [f32; crate::ml::patch_net::PATCH_ATTRS],
+    /// Whether any patch attribute, color, or position cue was activated.
+    pub active: bool,
+    /// Optional dominant color bucket hint (`0..=10` matching `objects::color_name`).
+    pub color_hint: Option<u8>,
+    /// Optional 3×3 grid position hint (`row * 3 + col`, `0..=8`).
+    pub position_hint: Option<u8>,
+    /// Positive `(attr_idx, weight)` pairs sorted descending by weight.
+    pub positive_attr_indices: Vec<(usize, f32)>,
+}
+
+/// Maps decomposed query facets to `AskMe-PatchNet`'s 32 material/form/shape
+/// attributes plus color and 3×3 spatial position hints.
+pub fn query_patch_target(facets: &[QueryFacet]) -> PatchQueryTarget {
+    use crate::ml::patch_net::PATCH_ATTRS;
+    let mut target = PatchQueryTarget::default();
+    let mut set_max = |idx: usize, val: f32| {
+        if idx < PATCH_ATTRS && val > target.weights[idx] {
+            target.weights[idx] = val.clamp(0.0, 1.0);
+        }
+    };
+    let mut row_hint: Option<u8> = None; // 0 top, 1 mid, 2 bot
+    let mut col_hint: Option<u8> = None; // 0 left, 1 center, 2 right
+
+    for f in facets {
+        if f.negated {
+            continue;
+        }
+        let mult = f.weight.clamp(0.5, 1.5);
+        let t = f.term.as_str();
+        let s = f.stem.as_str();
+
+        // Spatial position hints (supports both hyphenated/compound and separate tokens)
+        match t {
+            "top" | "upper" | "above" => row_hint = Some(0),
+            "bottom" | "lower" | "below" => row_hint = Some(2),
+            "middle" => row_hint = Some(1),
+            "left" => col_hint = Some(0),
+            "right" => col_hint = Some(2),
+            "center" | "centre" | "central" => {
+                if row_hint.is_none() {
+                    row_hint = Some(1);
+                }
+                col_hint = Some(1);
+            }
+            "topleft" => {
+                row_hint = Some(0);
+                col_hint = Some(0);
+            }
+            "topright" => {
+                row_hint = Some(0);
+                col_hint = Some(2);
+            }
+            "bottomleft" => {
+                row_hint = Some(2);
+                col_hint = Some(0);
+            }
+            "bottomright" => {
+                row_hint = Some(2);
+                col_hint = Some(2);
+            }
+            _ => {}
+        }
+
+        // Color hints (0..=10 matching objects::COLOR_NAMES)
+        let color = match (t, s) {
+            ("red" | "crimson" | "scarlet", _) => Some(0),
+            ("orange" | "amber", _) => Some(1),
+            ("yellow" | "gold" | "golden", _) => Some(2),
+            ("green" | "emerald" | "lime", _) => Some(3),
+            ("blue" | "cyan" | "teal" | "navy", _) => Some(4),
+            ("purple" | "violet", _) => Some(5),
+            ("pink" | "magenta", _) => Some(6),
+            ("white", _) => Some(7),
+            ("gray" | "grey" | "silver", _) => Some(8),
+            ("black" | "dark", _) => Some(9),
+            ("brown" | "wood" | "wooden", _) => Some(10),
+            _ => None,
+        };
+        if color.is_some() && target.color_hint.is_none() {
+            target.color_hint = color;
+        }
+
+        // Material / Form / Shape / Appearance attribute mappings
+        let mappings: &[(usize, f32)] = match (t, s) {
+            ("tinfoil" | "foil" | "aluminum" | "aluminium" | "tin", _) => &[
+                (0, 1.0),  // metallic_foil
+                (20, 0.80), // crinkled_faceted
+                (1, 0.65),  // shiny_metal
+                (31, 0.45), // cool_achromatic
+            ],
+            ("chrome" | "steel" | "metallic" | "metal" | "silver" | "stainless" | "titanium", _) => &[
+                (1, 1.0),  // shiny_metal
+                (0, 0.55), // metallic_foil
+                (31, 0.55), // cool_achromatic
+            ],
+            ("shiny" | "reflective" | "polished" | "mirror", _) | (_, "reflect") => &[
+                (1, 0.90), // shiny_metal
+                (0, 0.45), // metallic_foil
+            ],
+            ("gold" | "golden" | "brass" | "bronze" | "copper", _) | (_, "bronz") => &[
+                (2, 1.0),  // gold_brass
+                (1, 0.55), // shiny_metal
+                (30, 0.55), // warm_toned
+            ],
+            ("glass" | "crystal" | "prism" | "transparent", _) => &[
+                (3, 1.0),  // glass_crystal
+                (31, 0.35), // cool_achromatic
+            ],
+            ("paper" | "document" | "page" | "sheet" | "cardboard" | "parchment", _) => &[
+                (4, 1.0), // paper_document
+            ],
+            ("wood" | "wooden" | "timber" | "oak" | "pine" | "plywood", _) => &[
+                (5, 1.0),  // wood_natural
+                (30, 0.50), // warm_toned
+            ],
+            ("fabric" | "cloth" | "textile" | "cotton" | "wool" | "silk" | "velvet" | "linen", _) => &[
+                (6, 1.0), // fabric_soft
+            ],
+            ("plastic" | "vinyl" | "glossy" | "acrylic", _) => &[
+                (7, 1.0), // glossy_plastic
+            ],
+            ("water" | "liquid" | "ocean" | "sea" | "splash" | "droplet", _) => &[
+                (8, 1.0), // liquid_water
+            ],
+            ("glow" | "glowing" | "neon" | "led" | "laser" | "luminous" | "radiant", _) => &[
+                (9, 1.0),  // glowing_light
+                (29, 0.60), // bright_vivid
+            ],
+            ("icon" | "icons" | "badge" | "emblem" | "symbol" | "glyph" | "sticker" | "favicon", _)
+            | (_, "icon" | "badg" | "emblem" | "symbol" | "glyph") => &[
+                (10, 1.0), // icon_emblem
+                (26, 0.65), // high_contrast_graphic
+            ],
+            ("logo" | "crest" | "monogram" | "insignia" | "brand", _)
+            | (_, "logo" | "crest") => &[
+                (11, 1.0), // logo_crest
+                (10, 0.70), // icon_emblem
+                (26, 0.60), // high_contrast_graphic
+            ],
+            ("text" | "title" | "caption" | "heading" | "headline" | "label" | "subtitle" | "word", _)
+            | (_, "titl" | "label" | "caption" | "heading") => &[
+                (12, 1.0), // text_label
+                (26, 0.50), // high_contrast_graphic
+            ],
+            ("chart" | "diagram" | "graph" | "plot" | "table" | "flowchart" | "histogram" | "infographic", _)
+            | (_, "chart" | "diagram" | "graph") => &[
+                (13, 1.0), // chart_diagram
+                (22, 0.45), // rectangular_box
+            ],
+            ("button" | "ui" | "widget" | "toggle" | "slider" | "checkbox" | "toolbar" | "menu", _) => &[
+                (14, 1.0), // ui_control
+                (22, 0.50), // rectangular_box
+            ],
+            ("warning" | "caution" | "alert" | "hazard" | "sign" | "danger", _)
+            | (_, "warn" | "caution" | "alert" | "hazard") => &[
+                (15, 1.0), // warning_sign
+                (26, 0.60), // high_contrast_graphic
+            ],
+            ("kitchen" | "utensil" | "pan" | "pot" | "knife" | "fork" | "spoon" | "spatula" | "whisk" | "cutlery", _)
+            | (_, "utensil" | "spatula" | "whisk" | "cutleri") => &[
+                (16, 1.0), // kitchen_utensil
+                (1, 0.45), // shiny_metal
+            ],
+            ("food" | "fruit" | "apple" | "banana" | "pizza" | "bread" | "salad" | "meal" | "cake" | "soup", _) => &[
+                (17, 1.0), // food_organic
+            ],
+            ("phone" | "smartphone" | "laptop" | "computer" | "monitor" | "keyboard" | "camera" | "chip" | "circuit" | "device", _) => &[
+                (18, 1.0), // tech_device
+            ],
+            ("person" | "people" | "human" | "face" | "bird" | "dog" | "cat" | "horse" | "cow" | "sheep" | "animal" | "chef", _) => &[
+                (19, 1.0), // living_subject
+            ],
+            ("crinkled" | "crumpled" | "faceted" | "wrinkled" | "creased", _)
+            | (_, "crinkl" | "crumpl" | "facet") => &[
+                (20, 1.0), // crinkled_faceted
+            ],
+            ("circle" | "circular" | "round" | "ring" | "orb" | "sphere" | "disc", _)
+            | (_, "circl") => &[
+                (21, 1.0), // circular_round
+            ],
+            ("square" | "rectangle" | "rectangular" | "box" | "panel" | "frame" | "cube", _)
+            | (_, "squar" | "rectangl") => &[
+                (22, 1.0), // rectangular_box
+            ],
+            ("triangle" | "triangular" | "pyramid" | "cone" | "pointed", _)
+            | (_, "triangl") => &[
+                (23, 1.0), // triangular_pointed
+            ],
+            ("star" | "sparkle" | "starburst" | "burst", _)
+            | (_, "sparkl") => &[
+                (24, 1.0), // star_burst
+            ],
+            ("elongated" | "slim" | "narrow" | "tall", _) => &[
+                (25, 1.0), // elongated_slim
+            ],
+            ("graphic" | "illustration" | "vector" | "cartoon" | "clipart", _) => &[
+                (26, 0.90), // high_contrast_graphic
+                (10, 0.50), // icon_emblem
+            ],
+            ("photo" | "photorealistic" | "realistic", _) => &[
+                (27, 1.0), // photorealistic
+            ],
+            ("dark" | "night" | "moody" | "shadow", _) => &[
+                (28, 0.95), // dark_moody
+            ],
+            ("bright" | "vivid" | "vibrant", _) => &[
+                (29, 0.95), // bright_vivid
+            ],
+            ("warm", _) => &[
+                (30, 0.95), // warm_toned
+            ],
+            ("cool" | "monochrome" | "achromatic", _) => &[
+                (31, 0.95), // cool_achromatic
+            ],
+            _ => &[],
+        };
+        for &(idx, w) in mappings {
+            set_max(idx, (w * mult).min(1.0));
+        }
+    }
+
+    target.position_hint = match (row_hint, col_hint) {
+        (Some(r), Some(c)) => Some(r * 3 + c),
+        (Some(r), None) => Some(r * 3 + 1),
+        (None, Some(c)) => Some(3 + c),
+        (None, None) => None,
+    };
+
+    let mut pos: Vec<(usize, f32)> = target
+        .weights
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, w)| w > 0.0)
+        .collect();
+    pos.sort_by(|a, b| b.1.total_cmp(&a.1));
+    target.active = !pos.is_empty() || target.color_hint.is_some() || target.position_hint.is_some();
+    target.positive_attr_indices = pos;
+    target
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn stopwords_are_strictly_sorted() {
+        assert!(
+            STOPWORDS.windows(2).all(|w| w[0] < w[1]),
+            "STOPWORDS must be strictly sorted for binary_search"
+        );
+        assert!(is_stopword("the"));
+        assert!(is_stopword("sounds"));
+        assert!(!is_stopword("tinfoil"));
+    }
+
+    #[test]
+    fn lexicon_has_no_duplicate_stems_and_is_rich() {
+        let mut seen = HashSet::new();
+        let mut dups = Vec::new();
+        for e in LEXICON {
+            if !seen.insert(e.stem) {
+                dups.push(e.stem);
+            }
+        }
+        assert!(dups.is_empty(), "duplicate stems in LEXICON: {dups:?}");
+        assert!(LEXICON.len() >= 450, "expected expanded lexicon, got {}", LEXICON.len());
+    }
+
+    #[test]
+    fn tinfoil_icon_query_activates_expected_patch_targets() {
+        let facets = decompose_query_facets("a tinfoil icon");
+        let target = query_patch_target(&facets);
+        assert!(target.active);
+        assert!((target.weights[0] - 1.0).abs() < 1e-4, "metallic_foil");
+        assert!((target.weights[20] - 0.80).abs() < 1e-4, "crinkled_faceted");
+        assert!((target.weights[1] - 0.65).abs() < 1e-4, "shiny_metal");
+        assert!((target.weights[31] - 0.45).abs() < 1e-4, "cool_achromatic");
+        assert!((target.weights[10] - 1.0).abs() < 1e-4, "icon_emblem");
+        assert!((target.weights[26] - 0.65).abs() < 1e-4, "high_contrast_graphic");
+    }
+
+    #[test]
+    fn query_patch_target_extracts_color_and_position_hints() {
+        let facets = decompose_query_facets("red warning sign top left");
+        let target = query_patch_target(&facets);
+        assert_eq!(target.color_hint, Some(0)); // red
+        assert_eq!(target.position_hint, Some(0)); // top-left (0*3+0)
+        assert!(target.weights[15] >= 0.9); // warning_sign
+    }
 }

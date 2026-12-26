@@ -96,28 +96,35 @@ def download_one(item: dict, root: str) -> str:
     return dst
 
 
-def prepare_subset(root: str, n_train: int, n_val: int) -> dict:
-    ann_dir = f"{root}/annotations"
+def prepare_subset(root: str, n_train: int, n_val: int, ann_dir: str | None = None) -> dict:
+    ann_dir = ann_dir or f"{root}/annotations"
     train = select("train2017", n_train, 1701, ann_dir)
     val = select("val2017", n_val, 1702, ann_dir)
-    meta = {"classes": CLASSES, "train": train, "val": val}
-    with open(f"{root}/subset.json", "w") as f:
-        json.dump(meta, f)
     items = train + val
     done = fails = 0
+    failed_keys: set[tuple[str, int]] = set()
     t0 = time.time()
     with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
-        for fut in concurrent.futures.as_completed([ex.submit(download_one, it, root) for it in items]):
+        fut_to_item = {ex.submit(download_one, it, root): it for it in items}
+        for fut in concurrent.futures.as_completed(fut_to_item):
+            it = fut_to_item[fut]
             try:
                 fut.result()
                 done += 1
             except Exception as e:
                 fails += 1
+                failed_keys.add((it["split"], it["id"]))
                 if fails <= 5:
                     print("download failed:", e, flush=True)
             if done and done % 500 == 0:
                 print(f"downloaded {done}/{len(items)} ({time.time() - t0:.1f}s)", flush=True)
     print(f"download complete: {done}/{len(items)} ok, {fails} failed", flush=True)
+    if failed_keys:
+        train = [it for it in train if (it["split"], it["id"]) not in failed_keys]
+        val = [it for it in val if (it["split"], it["id"]) not in failed_keys]
+    meta = {"classes": CLASSES, "train": train, "val": val}
+    with open(f"{root}/subset.json", "w") as f:
+        json.dump(meta, f)
     return meta
 
 
@@ -159,39 +166,53 @@ def letterbox_into(img: np.ndarray, size: int = INPUT_SIZE) -> tuple[np.ndarray,
 
 
 def build_cache(meta: dict, root: str, out_prefix: str):
-    all_items = meta["train"] + meta["val"]
-    n = len(all_items)
-    imgs = np.zeros((n, INPUT_SIZE, INPUT_SIZE, 3), dtype=np.uint8)
+    train_items = meta["train"]
+    val_items = meta["val"]
+    valid_imgs = []
     boxes_all = []
     bad = 0
-    for i, it in enumerate(all_items):
-        split = "train2017" if it["split"] == "train2017" else "val2017"
-        path = f"{root}/{split}/{it['file']}"
-        try:
-            raw = np.asarray(Image.open(path).convert("RGB"), dtype=np.uint8)
-        except Exception:
-            bad += 1
-            boxes_all.append([])
-            continue
-        canvas, pad_x, pad_y, sx, sy = letterbox_into(raw, INPUT_SIZE)
-        imgs[i] = canvas
-        out_boxes = []
-        for cid, x, y, w, h in it["boxes"]:
-            x0 = (x * sx + pad_x) / INPUT_SIZE
-            y0 = (y * sy + pad_y) / INPUT_SIZE
-            x1 = ((x + w) * sx + pad_x) / INPUT_SIZE
-            y1 = ((y + h) * sy + pad_y) / INPUT_SIZE
-            x0, x1 = max(0.0, min(1.0, x0)), max(0.0, min(1.0, x1))
-            y0, y1 = max(0.0, min(1.0, y0)), max(0.0, min(1.0, y1))
-            if x1 - x0 > 0.015 and y1 - y0 > 0.015:
-                out_boxes.append((cid, x0, y0, x1, y1))
-        boxes_all.append(out_boxes)
-        if (i + 1) % 500 == 0:
-            print(f"cached {i + 1}/{n}", flush=True)
+    train_count = 0
+    val_count = 0
+    total = len(train_items) + len(val_items)
+    seen = 0
+    for is_val, items in ((False, train_items), (True, val_items)):
+        for it in items:
+            seen += 1
+            split = "train2017" if it["split"] == "train2017" else "val2017"
+            path = f"{root}/{split}/{it['file']}"
+            try:
+                raw = np.asarray(Image.open(path).convert("RGB"), dtype=np.uint8)
+            except Exception:
+                bad += 1
+                continue
+            canvas, pad_x, pad_y, sx, sy = letterbox_into(raw, INPUT_SIZE)
+            valid_imgs.append(canvas)
+            out_boxes = []
+            for cid, x, y, w, h in it["boxes"]:
+                x0 = (x * sx + pad_x) / INPUT_SIZE
+                y0 = (y * sy + pad_y) / INPUT_SIZE
+                x1 = ((x + w) * sx + pad_x) / INPUT_SIZE
+                y1 = ((y + h) * sy + pad_y) / INPUT_SIZE
+                x0, x1 = max(0.0, min(1.0, x0)), max(0.0, min(1.0, x1))
+                y0, y1 = max(0.0, min(1.0, y0)), max(0.0, min(1.0, y1))
+                if x1 - x0 > 0.015 and y1 - y0 > 0.015:
+                    out_boxes.append((cid, x0, y0, x1, y1))
+            boxes_all.append(out_boxes)
+            if is_val:
+                val_count += 1
+            else:
+                train_count += 1
+            if seen % 500 == 0:
+                print(f"cached {seen}/{total}", flush=True)
+    imgs = (
+        np.stack(valid_imgs, axis=0)
+        if valid_imgs
+        else np.zeros((0, INPUT_SIZE, INPUT_SIZE, 3), dtype=np.uint8)
+    )
     np.save(f"{out_prefix}_imgs.npy", imgs)
     with open(f"{out_prefix}_boxes.json", "w") as f:
-        json.dump({"classes": meta["classes"], "train_count": len(meta["train"]),
-                   "val_count": len(meta["val"]), "boxes": boxes_all, "bad": bad}, f)
+        json.dump({"classes": meta["classes"], "train_count": train_count,
+                   "val_count": val_count, "boxes": boxes_all, "bad": bad}, f)
     print(f"cache written: {out_prefix}_imgs.npy ({imgs.shape}), bad={bad}", flush=True)
 
 
@@ -206,8 +227,8 @@ def main():
     ann_dir = args.annotations or f"{args.root}/annotations"
     if not args.skip_download:
         if not os.path.exists(f"{args.root}/subset.json") or args.annotations:
-            os.makedirs(f"{args.root}/annotations", exist_ok=True)
-            meta = prepare_subset(args.root, args.train, args.val)
+            os.makedirs(ann_dir, exist_ok=True)
+            meta = prepare_subset(args.root, args.train, args.val, ann_dir=ann_dir)
         else:
             meta = json.load(open(f"{args.root}/subset.json"))
     else:

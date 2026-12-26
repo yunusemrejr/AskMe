@@ -8,12 +8,52 @@
 //!   speed without bloating AskMe's binary size.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crate::ingest::deflate::inflate_zlib;
 use crate::ml::audio_net::AUDIO_SR;
 use crate::ml::vision_net::{compute_frame_motion, MotionCue, RgbImage};
+
+const MAX_IMG_DIM: usize = 16_384;
+const MAX_IMG_PIXELS: usize = 33_554_432;
+
+static MEDIA_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static HAS_TESSERACT: OnceLock<bool> = OnceLock::new();
+
+fn unique_media_temp(prefix: &str, ext: &str) -> PathBuf {
+    let seq = MEDIA_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("{prefix}_{}_{seq}_{nanos}.{ext}", std::process::id()))
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn check_image_dims(w: usize, h: usize) -> Result<(), String> {
+    if w == 0 || h == 0 || w > MAX_IMG_DIM || h > MAX_IMG_DIM {
+        return Err("invalid or oversized image dimensions".into());
+    }
+    match w.checked_mul(h) {
+        Some(px) if px <= MAX_IMG_PIXELS => Ok(()),
+        _ => Err("image pixel count exceeds safety limit".into()),
+    }
+}
+
+/// Decodes image bytes from memory without an on-disk path.
+pub fn decode_image_bytes(bytes: &[u8]) -> Result<RgbImage, String> {
+    decode_image(bytes, None)
+}
 
 /// Probed metadata of a video or audio file.
 #[derive(Clone, Debug, Default)]
@@ -164,9 +204,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbImage, String> {
         pos = data_end + 4;
     }
 
-    if width == 0 || height == 0 || width > 8192 || height > 8192 {
-        return Err("invalid or oversized PNG dimensions".into());
-    }
+    check_image_dims(width, height)?;
     if interlace != 0 || (bit_depth != 8 && bit_depth != 16) {
         return Err("unsupported interlaced or sub-byte PNG; fallback to ffmpeg".into());
     }
@@ -282,12 +320,20 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<RgbImage, String> {
     let top_down = raw_h < 0;
     let bpp = u16::from_le_bytes([bytes[28], bytes[29]]);
     let comp = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
-    if (bpp != 24 && bpp != 32) || comp != 0 || width == 0 || height == 0 || width > 8192 || height > 8192 {
+    if (bpp != 24 && bpp != 32) || comp != 0 {
         return Err("unsupported BMP variant".into());
     }
+    check_image_dims(width, height)?;
     let px_bytes = (bpp / 8) as usize;
-    let row_stride = ((width * px_bytes) + 3) & !3;
-    if data_off + row_stride * height > bytes.len() {
+    let row_stride = width
+        .checked_mul(px_bytes)
+        .and_then(|v| v.checked_add(3))
+        .map(|v| v & !3)
+        .ok_or_else(|| "BMP stride overflow".to_string())?;
+    let total_px_bytes = row_stride
+        .checked_mul(height)
+        .ok_or_else(|| "BMP array size overflow".to_string())?;
+    if data_off.checked_add(total_px_bytes).is_none_or(|end| end > bytes.len()) {
         return Err("truncated BMP pixel array".into());
     }
     let mut out = vec![0u8; width * height * 3];
@@ -343,6 +389,7 @@ pub fn decode_pnm(bytes: &[u8]) -> Result<RgbImage, String> {
     }
     i += 1; // single whitespace separator
     let (w, h) = (nums[0], nums[1]);
+    check_image_dims(w, h)?;
     let mut out = vec![0u8; w * h * 3];
     if is_rgb {
         if i + w * h * 3 > bytes.len() {
@@ -373,19 +420,20 @@ fn decode_image_ffmpeg(
     max_w: usize,
     max_h: usize,
 ) -> Result<RgbImage, String> {
-    let tmp_path;
+    let _tmp_guard;
     let path = if let Some(p) = disk_path {
+        _tmp_guard = None;
         p.to_path_buf()
     } else {
-        let p = std::env::temp_dir().join(format!("askme_img_{}.bin", std::process::id()));
+        let p = unique_media_temp("askme_img", "bin");
         std::fs::write(&p, bytes).map_err(|e| format!("temp image write failed: {e}"))?;
-        tmp_path = p.clone();
-        let _ = &tmp_path;
+        _tmp_guard = Some(TempFileGuard(p.clone()));
         p
     };
 
     // Probe true aspect ratio first via ffprobe
     let probe = Command::new("ffprobe")
+        .stdin(Stdio::null())
         .args([
             "-v",
             "error",
@@ -418,16 +466,12 @@ fn decode_image_ffmpeg(
 
     let vf = format!("scale={w}:{h}");
     let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
+        .stdin(Stdio::null())
+        .args(["-nostdin", "-v", "error", "-i"])
         .arg(&path)
         .args(["-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
-        .output();
-
-    if disk_path.is_none() {
-        let _ = std::fs::remove_file(&path);
-    }
-
-    let out = out.map_err(|e| format!("ffmpeg image decode failed: {e}"))?;
+        .output()
+        .map_err(|e| format!("ffmpeg image decode failed: {e}"))?;
     if !out.status.success() || out.stdout.len() < w * h * 3 {
         return Err("ffmpeg could not decode image".into());
     }
@@ -572,16 +616,20 @@ fn resample_linear(input: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
 }
 
 fn decode_audio_ffmpeg(bytes: &[u8], disk_path: Option<&Path>) -> Result<Vec<f32>, String> {
+    let _tmp_guard;
     let path = if let Some(p) = disk_path {
+        _tmp_guard = None;
         p.to_path_buf()
     } else {
-        let p = std::env::temp_dir().join(format!("askme_aud_{}.bin", std::process::id()));
+        let p = unique_media_temp("askme_aud", "bin");
         std::fs::write(&p, bytes).map_err(|e| format!("temp audio write failed: {e}"))?;
+        _tmp_guard = Some(TempFileGuard(p.clone()));
         p
     };
 
     let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
+        .stdin(Stdio::null())
+        .args(["-nostdin", "-v", "error", "-i"])
         .arg(&path)
         .args([
             "-t",
@@ -595,13 +643,8 @@ fn decode_audio_ffmpeg(bytes: &[u8], disk_path: Option<&Path>) -> Result<Vec<f32
             "f32le",
             "pipe:1",
         ])
-        .output();
-
-    if disk_path.is_none() {
-        let _ = std::fs::remove_file(&path);
-    }
-
-    let out = out.map_err(|e| format!("ffmpeg audio decode failed: {e}"))?;
+        .output()
+        .map_err(|e| format!("ffmpeg audio decode failed: {e}"))?;
     if !out.status.success() || out.stdout.len() < 4 {
         return Err("ffmpeg could not decode audio".into());
     }
@@ -617,6 +660,7 @@ fn decode_audio_ffmpeg(bytes: &[u8], disk_path: Option<&Path>) -> Result<Vec<f32
 pub fn probe_media(path: &Path) -> MediaProbe {
     let mut probe = MediaProbe::default();
     let out = Command::new("ffprobe")
+        .stdin(Stdio::null())
         .args([
             "-v",
             "error",
@@ -690,7 +734,8 @@ pub fn extract_video(path: &Path) -> Result<ExtractedVideo, String> {
     );
 
     let mut child = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
+        .stdin(Stdio::null())
+        .args(["-nostdin", "-v", "error", "-i"])
         .arg(path)
         .args([
             "-t",
@@ -720,11 +765,7 @@ pub fn extract_video(path: &Path) -> Result<ExtractedVideo, String> {
     const PRIORITY_DIFF: f32 = 0.18;
 
     let decoded_count = if let Some(mut stdout) = child.stdout.take() {
-        loop {
-            match stdout.read_exact(&mut buf) {
-                Ok(()) => {}
-                Err(_) => break,
-            }
+        while stdout.read_exact(&mut buf).is_ok() {
             let t = (idx as f32) / fps;
             idx += 1;
             let img = RgbImage {
@@ -817,7 +858,8 @@ pub fn extract_video_frame_at(path: &Path, sec: f32, max_w: usize, max_h: usize)
     let vf = format!("scale={w}:{h}");
 
     let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-ss", &ts, "-i"])
+        .stdin(Stdio::null())
+        .args(["-nostdin", "-v", "error", "-ss", &ts, "-i"])
         .arg(path)
         .args(["-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
         .output()
@@ -834,7 +876,8 @@ pub fn extract_video_frame_at(path: &Path, sec: f32, max_w: usize, max_h: usize)
 
 fn extract_embedded_subtitles(path: &Path) -> Vec<(f32, f32, String)> {
     let Ok(out) = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
+        .stdin(Stdio::null())
+        .args(["-nostdin", "-v", "error", "-i"])
         .arg(path)
         .args(["-map", "0:s:0", "-f", "srt", "pipe:1"])
         .output()
@@ -848,8 +891,9 @@ fn extract_embedded_subtitles(path: &Path) -> Vec<(f32, f32, String)> {
 }
 
 fn parse_srt(srt: &str) -> Vec<(f32, f32, String)> {
+    let normalized = srt.replace("\r\n", "\n").replace('\r', "\n");
     let mut cues = Vec::new();
-    for block in srt.split("\n\n") {
+    for block in normalized.split("\n\n") {
         let lines: Vec<&str> = block.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
         if lines.len() < 2 {
             continue;
@@ -881,4 +925,138 @@ fn parse_srt_ts(s: &str) -> Option<f32> {
     let m: f32 = p[1].parse().ok()?;
     let sec: f32 = p[2].parse().ok()?;
     Some(h * 3600.0 + m * 60.0 + sec)
+}
+
+/// Returns true if the system `tesseract` CLI binary is available (cached once).
+pub fn tesseract_available() -> bool {
+    *HAS_TESSERACT.get_or_init(|| {
+        Command::new("tesseract")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+}
+
+/// Cheap heuristic estimating whether an image or video keyframe resembles a
+/// text-dense graphic, slide, document scan, or title card.
+pub fn looks_text_dense(img: &RgbImage) -> bool {
+    if img.width < 32 || img.height < 16 || img.data.len() < img.width * img.height * 3 {
+        return false;
+    }
+    let step_x = (img.width / 48).max(1);
+    let step_y = (img.height / 36).max(1);
+    let mut strong_edges = 0usize;
+    let mut samples = 0usize;
+    let mut extreme_luma = 0usize;
+    let luma = |x: usize, y: usize| -> f32 {
+        let i = (y * img.width + x) * 3;
+        0.299 * img.data[i] as f32 + 0.587 * img.data[i + 1] as f32 + 0.114 * img.data[i + 2] as f32
+    };
+    let mut y = 0;
+    while y + step_y < img.height {
+        let mut x = 0;
+        while x + step_x < img.width {
+            let l0 = luma(x, y);
+            let lx = luma(x + step_x, y);
+            let ly = luma(x, y + step_y);
+            if (l0 - lx).abs() > 55.0 || (l0 - ly).abs() > 55.0 {
+                strong_edges += 1;
+            }
+            if !(52.0..=205.0).contains(&l0) {
+                extreme_luma += 1;
+            }
+            samples += 1;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if samples < 32 {
+        return false;
+    }
+    let edge_ratio = strong_edges as f32 / samples as f32;
+    let bimodal_ratio = extreme_luma as f32 / samples as f32;
+    (0.08..=0.60).contains(&edge_ratio) && bimodal_ratio >= 0.45
+}
+
+/// Runs bounded `tesseract` OCR on an on-disk image file with a strict timeout.
+pub fn run_tesseract_file(path: &Path, timeout: Duration) -> Option<String> {
+    if !tesseract_available() {
+        return None;
+    }
+    let mut child = Command::new("tesseract")
+        .arg(path)
+        .arg("stdout")
+        .args(["--psm", "6"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    let stdout = child.stdout.take()?;
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(128 * 1024).read_to_end(&mut buf);
+        buf
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let raw = reader_handle.join().ok()?;
+                if !status.success() {
+                    return None;
+                }
+                let text = String::from_utf8_lossy(&raw);
+                let cleaned: String = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let alnum = cleaned.chars().filter(|c| c.is_alphanumeric()).count();
+                return if alnum >= 3 { Some(cleaned) } else { None };
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader_handle.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader_handle.join();
+                return None;
+            }
+        }
+    }
+}
+
+/// Fast bounded OCR helper for images and text-dense video title cards.
+///
+/// Cleanly returns `None` if `tesseract` is not installed, if the image is too
+/// small, or if OCR exceeds the 3-second budget.
+pub fn ocr_image_optional(img: &RgbImage) -> Option<String> {
+    if !tesseract_available() || img.width < 32 || img.height < 16 {
+        return None;
+    }
+    if img.data.len() < img.width * img.height * 3 {
+        return None;
+    }
+    let tmp = unique_media_temp("askme_ocr", "ppm");
+    let _guard = TempFileGuard(tmp.clone());
+    let header = format!("P6\n{} {}\n255\n", img.width, img.height);
+    let px_len = img.width * img.height * 3;
+    let mut ppm = Vec::with_capacity(header.len() + px_len);
+    ppm.extend_from_slice(header.as_bytes());
+    ppm.extend_from_slice(&img.data[..px_len]);
+    std::fs::write(&tmp, &ppm).ok()?;
+    run_tesseract_file(&tmp, Duration::from_secs(3))
 }

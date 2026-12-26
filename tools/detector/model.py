@@ -154,6 +154,8 @@ def count_params(model: nn.Module) -> int:
 def decode_outputs(cls_logits, box_logits, ctr_logits, strides=STRIDES, topk: int = 100):
     """Decode multi-scale FCOS outputs into normalized xyxy boxes.
 
+    Filters out degenerate boxes (width < 0.01 or height < 0.01) and non-finite
+    entries before top-k selection, matching `src/ml/detect.rs`.
     Returns per-image (boxes[N,4], scores[N], classes[N]) candidates sorted
     globally by score (not yet NMS-filtered).
     """
@@ -166,28 +168,59 @@ def decode_outputs(cls_logits, box_logits, ctr_logits, strides=STRIDES, topk: in
             box = box_logits[si][b]
             ctr = ctr_logits[si][b]
             C, gh, gw = cls.shape
-            probs = torch.sigmoid(cls)
-            ctr_p = torch.sigmoid(ctr)
+            probs = torch.sigmoid(cls).clamp(0.0, 1.0)
+            ctr_p = torch.sigmoid(ctr).clamp(0.0, 1.0)
             scores = torch.sqrt((probs * ctr_p).clamp(min=0.0, max=1.0))
-            flat_scores = scores.reshape(-1)
+
+            gy_grid, gx_grid = torch.meshgrid(
+                torch.arange(gh, dtype=torch.float32, device=box.device),
+                torch.arange(gw, dtype=torch.float32, device=box.device),
+                indexing="ij",
+            )
+            flat_box = box.reshape(4, gh * gw)
+            l = torch.exp(torch.clamp(flat_box[0], -5.0, 2.5))
+            t = torch.exp(torch.clamp(flat_box[1], -5.0, 2.5))
+            r = torch.exp(torch.clamp(flat_box[2], -5.0, 2.5))
+            btm = torch.exp(torch.clamp(flat_box[3], -5.0, 2.5))
+            cx = gx_grid.reshape(-1) + 0.5
+            cy = gy_grid.reshape(-1) + 0.5
+            x0 = ((cx - l) / gw).clamp(0.0, 1.0)
+            y0 = ((cy - t) / gh).clamp(0.0, 1.0)
+            x1 = ((cx + r) / gw).clamp(0.0, 1.0)
+            y1 = ((cy + btm) / gh).clamp(0.0, 1.0)
+            valid_box = (
+                torch.isfinite(l)
+                & torch.isfinite(t)
+                & torch.isfinite(r)
+                & torch.isfinite(btm)
+                & ((x1 - x0) >= 0.01)
+                & ((y1 - y0) >= 0.01)
+            )
+            valid_scores = scores.reshape(C, gh * gw)
+            valid_mask = valid_box.unsqueeze(0).expand(C, -1) & torch.isfinite(valid_scores)
+            masked_scores = torch.where(
+                valid_mask, valid_scores, torch.full_like(valid_scores, -1.0)
+            )
+            flat_scores = masked_scores.reshape(-1)
             k = min(topk, flat_scores.numel())
             top_scores, top_idx = torch.topk(flat_scores, k)
+            keep = top_scores >= 0.0
+            top_scores = top_scores[keep]
+            top_idx = top_idx[keep]
+            if top_idx.numel() == 0:
+                continue
             cell_idx = top_idx % (gh * gw)
             cls_idx = top_idx // (gh * gw)
-            gy = torch.div(cell_idx, gw, rounding_mode="floor").float()
-            gx = (cell_idx % gw).float()
-            flat_box = box.reshape(4, gh * gw)
-            l = torch.exp(torch.clamp(flat_box[0, cell_idx], -5.0, 2.5))
-            t = torch.exp(torch.clamp(flat_box[1, cell_idx], -5.0, 2.5))
-            r = torch.exp(torch.clamp(flat_box[2, cell_idx], -5.0, 2.5))
-            btm = torch.exp(torch.clamp(flat_box[3, cell_idx], -5.0, 2.5))
-            x0 = ((gx + 0.5 - l) / gw).clamp(0.0, 1.0)
-            y0 = ((gy + 0.5 - t) / gh).clamp(0.0, 1.0)
-            x1 = ((gx + 0.5 + r) / gw).clamp(0.0, 1.0)
-            y1 = ((gy + 0.5 + btm) / gh).clamp(0.0, 1.0)
-            boxes_b.append(torch.stack([x0, y0, x1, y1], 1))
+            boxes_b.append(torch.stack([x0[cell_idx], y0[cell_idx], x1[cell_idx], y1[cell_idx]], 1))
             scores_b.append(top_scores)
             clses_b.append(cls_idx)
+        if not boxes_b:
+            out.append((
+                torch.zeros((0, 4), dtype=torch.float32),
+                torch.zeros((0,), dtype=torch.float32),
+                torch.zeros((0,), dtype=torch.long),
+            ))
+            continue
         boxes = torch.cat(boxes_b, 0)
         scores = torch.cat(scores_b, 0)
         clses = torch.cat(clses_b, 0)

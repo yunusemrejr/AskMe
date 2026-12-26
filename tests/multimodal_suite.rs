@@ -567,7 +567,7 @@ fn multimodal_bird_at_night_and_angry_full_benchmark() {
     let (nf, nc) = index.counts();
     assert!(nf >= 10 && nc >= 60, "expected >=10 files & >=60 chunks, got {nf}/{nc}");
 
-    // Test AKM1 binary persistence round-trip!
+    // Test AKM3 binary persistence round-trip!
     let idx_file = dir.join("test_index.akm");
     save_index(&index, &idx_file).unwrap();
     let index = load_index(&idx_file).unwrap();

@@ -1,9 +1,9 @@
 [package]
 name = "askme"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["Yunus Emre Vurgun"]
-description = "Compact edge-optimized multimodal local semantic search desktop app with 100% custom pure-Rust neural networks."
+description = "Compact edge-optimized multimodal local semantic & spatial-pinpoint search desktop app with custom neural networks and C AVX2 SIMD kernels."
 license = "MIT"
 readme = "README.md"
 

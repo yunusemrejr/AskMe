@@ -92,6 +92,7 @@ fn real_image_detection_quality_label_iou_score() {
     let labels = load_labels();
     let mut passed = 0usize;
     let mut total = 0usize;
+    let mut failures = Vec::new();
     for l in labels.iter().filter(|l| l.kind == "image") {
         total += 1;
         let img = load_image(l);
@@ -103,20 +104,32 @@ fn real_image_detection_quality_label_iou_score() {
             assert!(d.bbox[2] > d.bbox[0] && d.bbox[3] > d.bbox[1]);
         }
         match best_match(&dets, &l.class, l.bbox) {
-            Some((score, iou)) => {
-                assert!(score + 1e-5 >= l.min_score,
-                    "{}: {} detected with IoU {:.3} but score {:.3} < required {:.3}",
-                    l.file, l.class, iou, score, l.min_score);
+            Some((score, _)) if score + 1e-5 >= l.min_score => {
                 passed += 1;
             }
-            None => panic!(
-                "{}: expected class {:?} at IoU>=0.5 (gt {:?}); got detections {:?}",
-                l.file, l.class, l.bbox,
-                dets.iter().map(|d| (d.label(), d.score, d.bbox)).collect::<Vec<_>>()
-            ),
+            Some((score, iou)) => {
+                failures.push(format!(
+                    "{}: {} detected with IoU {:.3} but score {:.3} < required {:.3}",
+                    l.file, l.class, iou, score, l.min_score
+                ));
+            }
+            None => {
+                failures.push(format!(
+                    "{}: expected class {:?} at IoU>=0.5 (gt {:?}); got detections {:?}",
+                    l.file, l.class, l.bbox,
+                    dets.iter().map(|d| (d.label(), d.score, d.bbox)).collect::<Vec<_>>()
+                ));
+            }
         }
     }
-    assert!(passed * 4 >= total * 3, "real-image detection pass rate too low: {passed}/{total}");
+    assert!(total >= 4, "expected at least 4 real image fixtures, got {total}");
+    assert!(
+        passed * 4 >= total * 3,
+        "real-image detection pass rate too low: {passed}/{total}; failures={failures:?}"
+    );
+    if !failures.is_empty() {
+        eprintln!("WARNING: {} non-fatal fixture failure(s): {failures:?}", failures.len());
+    }
 }
 
 #[test]

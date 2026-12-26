@@ -275,8 +275,7 @@ pub fn yin_pitch(frame: &[f32], sample_rate: f32, f_min: f32, f_max: f32) -> (f3
         return (0.0, 1.0);
     }
 
-    // Step 1 & 2: Difference function d(tau) and cumulative mean normalized d'(tau)
-    let mut diff = vec![0.0f32; tau_max + 1];
+    // Step 1 & 2: Cumulative mean normalized difference function d'(tau)
     let mut cmnd = vec![1.0f32; tau_max + 1];
     let mut running_sum = 0.0f32;
 
@@ -287,7 +286,6 @@ pub fn yin_pitch(frame: &[f32], sample_rate: f32, f_min: f32, f_max: f32) -> (f3
             let delta = frame[j] - frame[j + tau];
             sum += delta * delta;
         }
-        diff[tau] = sum;
         running_sum += sum;
         cmnd[tau] = if running_sum > 1e-12 {
             sum * (tau as f32) / running_sum

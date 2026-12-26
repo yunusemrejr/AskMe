@@ -11,26 +11,148 @@ pub mod deflate;
 pub mod documents;
 pub mod media;
 
+use std::collections::{HashMap, VecDeque};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use crate::ingest::archive::{
     extract_external_archive, extract_single_gz, extract_tar, extract_tar_gz, extract_zip,
 };
 use crate::ingest::documents::{
-    chunk_plain_text, extract_docx, extract_epub, extract_html_text, extract_odf, extract_pdf,
-    extract_pptx, extract_rtf_text, extract_xlsx, DocSection,
+    chunk_plain_text, extract_document_visuals_and_ocr, extract_docx, extract_epub,
+    extract_html_text, extract_odf, extract_pdf, extract_pptx, extract_rtf_text, extract_xlsx,
+    DocSection,
 };
-use crate::ingest::media::{decode_audio, decode_image, extract_video};
+use crate::ingest::media::{
+    decode_audio, decode_image, extract_video, looks_text_dense, ocr_image_optional,
+};
 use crate::ml::audio_net::{compute_waveform_envelope, AUDIO_SR};
+use crate::ml::regions::{propose_and_encode_regions, VisualRegion};
 use crate::ml::tensor::{fnv1a_64, Int8Vec};
 use crate::objects::{
     color_name, describe_objects, estimate_color, position_bucket, DetectedObject, ObjectTracker,
     TrackSummary,
 };
 use crate::ml::{AskMeEncoder, Modality};
+
+static INGEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Sidecar visual metadata per chunk (`regions` + `visual_ref`), kept outside
+/// [`IngestedChunk`] / [`IngestedFile`] so external struct literals stay 100% compatible.
+#[derive(Clone, Debug, Default)]
+pub struct ChunkVisualExtras {
+    pub regions: Vec<VisualRegion>,
+    pub visual_ref: Option<String>,
+}
+
+type ExtrasKey = (String, Option<String>, u64);
+
+struct ExtrasCache {
+    map: HashMap<ExtrasKey, Vec<ChunkVisualExtras>>,
+    order: VecDeque<ExtrasKey>,
+}
+
+fn extras_cache() -> &'static Mutex<ExtrasCache> {
+    static CACHE: OnceLock<Mutex<ExtrasCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(ExtrasCache {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    })
+}
+
+fn store_file_chunk_extras(
+    source_path: &str,
+    archive_member: &Option<String>,
+    content_hash: u64,
+    extras: Vec<ChunkVisualExtras>,
+) {
+    if extras
+        .iter()
+        .all(|e| e.regions.is_empty() && e.visual_ref.is_none())
+    {
+        return;
+    }
+    const MAX_CACHED_FILES: usize = 512;
+    let key = (source_path.to_string(), archive_member.clone(), content_hash);
+    if let Ok(mut cache) = extras_cache().lock() {
+        if !cache.map.contains_key(&key) {
+            cache.order.push_back(key.clone());
+        }
+        cache.map.insert(key, extras);
+        while cache.order.len() > MAX_CACHED_FILES {
+            if let Some(old) = cache.order.pop_front() {
+                cache.map.remove(&old);
+            }
+        }
+    }
+}
+
+/// Retrieves sidecar visual extras (`regions`, `visual_ref`) recorded during ingestion.
+pub fn get_file_chunk_extras(
+    source_path: &str,
+    archive_member: &Option<String>,
+    content_hash: u64,
+) -> Option<Vec<ChunkVisualExtras>> {
+    let key = (source_path.to_string(), archive_member.clone(), content_hash);
+    extras_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.map.get(&key).cloned())
+}
+
+fn unique_ingest_temp(prefix: &str, ext: &str) -> PathBuf {
+    let seq = INGEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("{prefix}_{}_{seq}_{nanos}.{ext}", std::process::id()))
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Detects MPEG-TS transport stream packets (`0x47` sync byte every 188 bytes)
+/// and rejects valid UTF-8 TypeScript source files so `.ts` code is never misrouted to video.
+fn is_mpeg_ts_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    // Valid UTF-8 text without NUL bytes is TypeScript source code, not MPEG-TS!
+    let sample = &bytes[..bytes.len().min(4096)];
+    if !sample.contains(&0) && std::str::from_utf8(sample).is_ok() {
+        return false;
+    }
+    // Check 188-byte MPEG-TS packet sync cadence (0x47)
+    if bytes.len() >= 188 * 3 {
+        if let Some(first_sync) = bytes[..188].iter().position(|&b| b == 0x47) {
+            if bytes[first_sync + 188] == 0x47 && bytes[first_sync + 376] == 0x47 {
+                return true;
+            }
+        }
+        return false;
+    }
+    bytes[0] == 0x47 && looks_like_text(sample).eq(&false)
+}
+
+fn file_is_mpeg_ts(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = vec![0u8; 4096];
+    let n = f.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+    is_mpeg_ts_bytes(&buf)
+}
 
 /// Live atomic ingestion progress shared with the GUI thread.
 #[derive(Default, Debug)]
@@ -249,7 +371,10 @@ pub fn ingest_single_path(path: &Path, encoder: &AskMeEncoder) -> Vec<IngestedFi
     }
 
     // Video files stay streamed from disk via ffmpeg (never load a 2 GB MP4 into RAM!)
-    if is_video_ext(&lower) {
+    // `.ts` files are checked first so TypeScript code routes to Modality::Code, NOT video.
+    let treat_as_video = is_video_ext(&lower)
+        && (!lower.ends_with(".ts") || file_is_mpeg_ts(path));
+    if treat_as_video {
         if let Some(vf) = ingest_video_file(path, &base_name, file_size, mtime, encoder) {
             return vec![vf];
         }
@@ -301,16 +426,18 @@ fn ingest_bytes_or_disk(
     let content_hash = fnv1a_64(&bytes[..bytes.len().min(65_536)]) ^ file_size;
 
     // 1. Video inside an archive: spill briefly to temp file, extract, clean up
-    if is_video_ext(&lower) {
-        let tmp = std::env::temp_dir().join(format!(
-            "askme_avid_{}_{}.mp4",
-            std::process::id(),
-            content_hash
-        ));
+    //    For `.ts`, verify MPEG-TS sync packets so TypeScript code is never misrouted.
+    let treat_as_video = is_video_ext(&lower)
+        && (!lower.ends_with(".ts") || is_mpeg_ts_bytes(bytes));
+    if treat_as_video {
+        let tmp = unique_ingest_temp("askme_avid", "mp4");
+        let _guard = TempFileGuard(tmp.clone());
         if std::fs::write(&tmp, bytes).is_ok() {
             let mut vf = ingest_video_file(&tmp, display_name, file_size, mtime, encoder);
-            let _ = std::fs::remove_file(&tmp);
             if let Some(ref mut f) = vf {
+                if let Some(extras) = get_file_chunk_extras(&tmp.to_string_lossy(), &None, f.content_hash) {
+                    store_file_chunk_extras(source_path, &archive_member, f.content_hash, extras);
+                }
                 f.source_path = source_path.to_string();
                 f.archive_member = archive_member;
             }
@@ -323,8 +450,9 @@ fn ingest_bytes_or_disk(
     if is_image_ext(&lower) {
         let img = decode_image(bytes, disk_path).ok()?;
         let (emb, _, summary) = encoder.encode_image(&img);
-        let objects: Vec<DetectedObject> = encoder
-            .detect_objects(&img)
+        let detections = encoder.detect_objects(&img);
+        let regions = propose_and_encode_regions(&img, &detections, &encoder.patch_net, 10);
+        let objects: Vec<DetectedObject> = detections
             .into_iter()
             .map(|d| DetectedObject {
                 class_id: d.class_id,
@@ -341,7 +469,8 @@ fn ingest_bytes_or_disk(
             summary.tags.join(" · ")
         };
         let obj_desc = describe_objects(&objects);
-        let chunk_text = if obj_desc.is_empty() {
+        let region_labels = summarize_region_labels(&regions);
+        let mut chunk_text = if obj_desc.is_empty() {
             format!("Visual cues: {tags_str}")
         } else {
             let tokens: String = objects
@@ -358,6 +487,17 @@ fn ingest_bytes_or_disk(
                 .join(" ");
             format!("Visual cues: {tags_str} · Objects: {obj_desc} [{tokens}]")
         };
+        if !region_labels.is_empty() {
+            chunk_text.push_str(" · Regions: ");
+            chunk_text.push_str(&region_labels);
+        }
+        if looks_text_dense(&img) {
+            if let Some(ocr) = ocr_image_optional(&img) {
+                let one_line = ocr.replace('\n', " ");
+                chunk_text.push_str(" · OCR: ");
+                chunk_text.push_str(&one_line);
+            }
+        }
         let chunk = IngestedChunk {
             location: format!("Image {}×{}", img.width, img.height),
             text: chunk_text,
@@ -367,6 +507,15 @@ fn ingest_bytes_or_disk(
             objects,
             embedding: Int8Vec::quantize(&emb),
         };
+        store_file_chunk_extras(
+            source_path,
+            &archive_member,
+            content_hash,
+            vec![ChunkVisualExtras {
+                regions,
+                visual_ref: None,
+            }],
+        );
         return Some(IngestedFile {
             display_name: display_name.to_string(),
             source_path: source_path.to_string(),
@@ -396,8 +545,8 @@ fn ingest_bytes_or_disk(
         );
     }
 
-    // 4. Structured Office / PDF / EPUB / Web Documents
-    let (modality, sections): (Modality, Vec<DocSection>) = if lower.ends_with(".docx") {
+    // 4. Structured Office / PDF / EPUB / Web Documents (+ embedded visuals & PDF OCR!)
+    let (modality, mut sections): (Modality, Vec<DocSection>) = if lower.ends_with(".docx") {
         (Modality::Document, extract_docx(bytes).unwrap_or_default())
     } else if lower.ends_with(".pptx") {
         (Modality::Document, extract_pptx(bytes).unwrap_or_default())
@@ -430,11 +579,46 @@ fn ingest_bytes_or_disk(
         (Modality::Text, chunk_plain_text(&strings, false))
     };
 
-    if sections.is_empty() {
+    // Extract document embedded visuals (DOCX/PPTX/XLSX/ODF/EPUB/PDF/HTML/MD)
+    // and run bounded OCR on low-text PDF pages.
+    let doc_ext = if bytes.starts_with(b"%PDF-") {
+        "pdf"
+    } else {
+        lower.rsplit('.').next().unwrap_or("")
+    };
+    let doc_visuals = if matches!(
+        doc_ext,
+        "pdf" | "docx" | "pptx" | "xlsx" | "odt" | "odp" | "ods" | "epub" | "html" | "htm" | "md"
+            | "markdown"
+    ) {
+        let mut page_chars: HashMap<usize, usize> = HashMap::new();
+        if doc_ext == "pdf" {
+            for sec in &sections {
+                if let Some(rest) = sec.label.strip_prefix("Page ") {
+                    if let Ok(p) = rest.trim().parse::<usize>() {
+                        *page_chars.entry(p).or_insert(0) += sec.text.len();
+                    }
+                }
+            }
+        }
+        let dummy = Path::new("");
+        let vis_path = disk_path.unwrap_or(dummy);
+        let (visuals, ocr_sections) =
+            extract_document_visuals_and_ocr(vis_path, bytes, doc_ext, &page_chars);
+        if !ocr_sections.is_empty() {
+            sections.extend(ocr_sections);
+        }
+        visuals
+    } else {
+        Vec::new()
+    };
+
+    if sections.is_empty() && doc_visuals.is_empty() {
         return None;
     }
 
-    let mut chunks = Vec::with_capacity(sections.len());
+    let mut chunks = Vec::with_capacity(sections.len() + doc_visuals.len());
+    let mut extras = Vec::with_capacity(sections.len() + doc_visuals.len());
     for sec in sections {
         let (emb, _) = encoder.encode_text(&sec.text);
         chunks.push(IngestedChunk {
@@ -446,7 +630,60 @@ fn ingest_bytes_or_disk(
             objects: Vec::new(),
             embedding: Int8Vec::quantize(&emb),
         });
+        extras.push(ChunkVisualExtras::default());
     }
+
+    // Encode document visual assets with VisionNet + TinyDet + PatchNet regions!
+    for vis in doc_visuals {
+        let (emb, _, summary) = encoder.encode_image(&vis.image);
+        let detections = encoder.detect_objects(&vis.image);
+        let regions = propose_and_encode_regions(&vis.image, &detections, &encoder.patch_net, 8);
+        let objects: Vec<DetectedObject> = detections
+            .into_iter()
+            .map(|d| DetectedObject {
+                class_id: d.class_id,
+                score: d.score,
+                bbox: d.bbox,
+                track_id: 0,
+                color: estimate_color(&vis.image, d.bbox),
+                position: position_bucket(d.bbox),
+            })
+            .collect();
+        let region_labels = summarize_region_labels(&regions);
+        let obj_desc = describe_objects(&objects);
+        let mut text = if !vis.caption_hint.is_empty() {
+            format!("Visual: {}", vis.caption_hint)
+        } else {
+            format!("Visual: {}", vis.location)
+        };
+        if !summary.tags.is_empty() {
+            text.push_str(" · ");
+            text.push_str(&summary.tags.join(" · "));
+        }
+        if !region_labels.is_empty() {
+            text.push_str(" · Regions: ");
+            text.push_str(&region_labels);
+        }
+        if !obj_desc.is_empty() {
+            text.push_str(" · Objects: ");
+            text.push_str(&obj_desc);
+        }
+        chunks.push(IngestedChunk {
+            location: vis.location,
+            text,
+            start_sec: 0.0,
+            end_sec: 0.0,
+            salient_box: summary.salient_box,
+            objects,
+            embedding: Int8Vec::quantize(&emb),
+        });
+        extras.push(ChunkVisualExtras {
+            regions,
+            visual_ref: Some(vis.visual_ref),
+        });
+    }
+
+    store_file_chunk_extras(source_path, &archive_member, content_hash, extras);
 
     Some(IngestedFile {
         display_name: display_name.to_string(),
@@ -535,6 +772,34 @@ fn ingest_audio_file(
     })
 }
 
+/// Crops away the symmetric letterbox padding added by `extract_video` when the
+/// source video aspect ratio differs from 1:1, restoring exact active-frame coordinates.
+fn unletterbox_video_frame(frame: &crate::ml::vision_net::RgbImage, src_w: usize, src_h: usize) -> crate::ml::vision_net::RgbImage {
+    if src_w == 0 || src_h == 0 || src_w == src_h || frame.width < 8 || frame.height < 8 {
+        return frame.clone();
+    }
+    let fw = frame.width as f32;
+    let fh = frame.height as f32;
+    let scale = (fw / src_w as f32).min(fh / src_h as f32);
+    let new_w = ((src_w as f32 * scale).round() as usize).clamp(4, frame.width);
+    let new_h = ((src_h as f32 * scale).round() as usize).clamp(4, frame.height);
+    if new_w == frame.width && new_h == frame.height {
+        return frame.clone();
+    }
+    let pad_x = (frame.width - new_w) / 2;
+    let pad_y = (frame.height - new_h) / 2;
+    let mut data = Vec::with_capacity(new_w * new_h * 3);
+    for y in 0..new_h {
+        let row_start = ((pad_y + y) * frame.width + pad_x) * 3;
+        data.extend_from_slice(&frame.data[row_start..row_start + new_w * 3]);
+    }
+    crate::ml::vision_net::RgbImage {
+        width: new_w,
+        height: new_h,
+        data,
+    }
+}
+
 fn ingest_video_file(
     path: &Path,
     display_name: &str,
@@ -552,17 +817,34 @@ fn ingest_video_file(
 
     let mut tracker = ObjectTracker::new(2.5);
     let mut chunks = Vec::with_capacity(extracted.frames.len());
+    let mut extras = Vec::with_capacity(extracted.frames.len());
+    let mut ocr_calls_used = 0usize;
+    const MAX_VIDEO_OCR_CALLS: usize = 4;
+    let probe_w = extracted.probe.width;
+    let probe_h = extracted.probe.height;
     for (idx, vf) in extracted.frames.iter().enumerate() {
         let t = vf.t;
-        let frame = &vf.image;
+        // Crop away ffmpeg's 160x160 letterbox padding so detectors, PatchNet regions,
+        // colors, OCR, and visual saliency align pixel-for-pixel with the real video aspect!
+        let active_frame = unletterbox_video_frame(&vf.image, probe_w, probe_h);
+        let frame = &active_frame;
         let motion = vf.motion;
 
-        // Object detection + lightweight tracking on the letterboxed keyframe.
+        // Object detection + lightweight tracking + PatchNet region extraction on the active frame.
         let detections = encoder.detect_objects(frame);
+        let regions = propose_and_encode_regions(frame, &detections, &encoder.patch_net, 8);
         let mut objects = tracker.update(t, &detections);
         for o in objects.iter_mut() {
             o.color = estimate_color(frame, o.bbox);
         }
+
+        // Bounded OCR on up to 4 high-text title-card keyframes per video.
+        let ocr_text = if ocr_calls_used < MAX_VIDEO_OCR_CALLS && looks_text_dense(frame) {
+            ocr_calls_used += 1;
+            ocr_image_optional(frame).map(|s| s.replace('\n', " "))
+        } else {
+            None
+        };
 
         // Synchronized 2.0-second audio window centered around frame timestamp `t`
         let audio_win = if !extracted.audio_pcm.is_empty() {
@@ -616,11 +898,20 @@ fn ingest_video_file(
             })
             .collect::<Vec<_>>()
             .join(" ");
-        let desc = if !sub_text.is_empty() {
+        let mut desc = if !sub_text.is_empty() {
             format!("{} · \"{}\"", cues.join(" · "), sub_text)
         } else {
             format!("Scene cues @ {}: {}", format_timestamp(t), cues.join(" · "))
         };
+        if let Some(ref ot) = ocr_text {
+            desc.push_str(" · On-screen: ");
+            desc.push_str(ot);
+        }
+        let region_labels = summarize_region_labels(&regions);
+        if !region_labels.is_empty() {
+            desc.push_str(" · Regions: ");
+            desc.push_str(&region_labels);
+        }
         let desc = if obj_desc.is_empty() {
             desc
         } else if obj_tokens.is_empty() {
@@ -644,13 +935,19 @@ fn ingest_video_file(
             objects,
             embedding: Int8Vec::quantize(&emb),
         });
+        extras.push(ChunkVisualExtras {
+            regions,
+            visual_ref: Some(format!("video_time:{t:.2}")),
+        });
     }
 
     let tracks = tracker.summaries();
     let content_hash = fnv1a_64(display_name.as_bytes()) ^ file_size ^ mtime;
+    let src_str = path.to_string_lossy().to_string();
+    store_file_chunk_extras(&src_str, &None, content_hash, extras);
     Some(IngestedFile {
         display_name: display_name.to_string(),
-        source_path: path.to_string_lossy().to_string(),
+        source_path: src_str,
         archive_member: None,
         modality: Modality::Video,
         file_size,
@@ -661,6 +958,20 @@ fn ingest_video_file(
         chunks,
         tracks,
     })
+}
+
+fn summarize_region_labels(regions: &[VisualRegion]) -> String {
+    let mut seen = Vec::new();
+    for r in regions {
+        let lbl = r.label.trim();
+        if !lbl.is_empty() && !seen.iter().any(|s: &String| s == lbl) {
+            seen.push(lbl.to_string());
+        }
+        if seen.len() >= 5 {
+            break;
+        }
+    }
+    seen.join(", ")
 }
 
 /// Coarse positional word for caption search text.

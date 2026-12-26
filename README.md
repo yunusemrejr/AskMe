@@ -1,25 +1,30 @@
 # AskMe
 
-**AskMe** is a compact, local-first Linux desktop application written in pure Rust (`0` third-party crate dependencies, ~1.29 MB stripped release binary) for instant, section- and timestamp-level multimodal semantic search, now with on-device object detection, tracking, and object-aware video search.
+**AskMe** (`v0.3.0`) is a compact, local-first Linux desktop application built in Rust + C11 AVX2/FMA SIMD kernels (`0` third-party Rust crate dependencies, **~1.85 MB** stripped release binary including embedded neural weights) for blazing-fast, section-, timestamp-, and spatial-region-level multimodal semantic search.
 
-Drag and drop files, recursive folders, archives, PDFs, Office decks, source code, images, audio, and videos straight into the window. AskMe encodes every section, frame, and acoustic window locally using custom pure-Rust neural networks and signal-processing pipelines, maps everything into a unified 256-dimensional Int8-quantized hypersphere, and opens each search hit directly at the relevant passage, slide, page, line, or second.
+Drag and drop files, recursive folders, archives, PDFs, Office decks, source code, images, audio, and videos straight into the window. AskMe encodes every section, keyframe, embedded document graphic, PDF page, and acoustic window locally, maps them into a quantized 256-D hypersphere + 32-attribute spatial region index, and lists **every distinct match separately and clickably**—even multiple locations inside the same video, image, or document—opening straight at the exact passage, page, timestamp, and pinpointed bounding box.
 
 ## Highlights
 
-- **Zero External ML Libraries & Zero Pretrained Checkpoints**: Every tensor kernel, 1D/2D Radix-2 FFT, Gabor Wavelet Scattering CNN (`ScatNet-2D`), 1D Spectro-Temporal Bioacoustic Chirp/YIN/Roughness CNN (`AudioScatNet-1D`), Hyperdimensional Subword SwiGLU Text Encoder (`TextHD-Net`), InfoNCE-calibrated `CrossModalAligner`, and Int8 quantized index is built directly in Rust.
-- **Custom On-Device Object Detector & Tracker**: `AskMe-TinyDet` v4 is an anchor-free FCOS-style int8 detector (depthwise-separable CNN backbone, 3-level FPN, 113,979 parameters, 128,629-byte `AMW1` weights) trained from random initialization by `tools/detector/` on a 20,000-image / 20-class COCO 2017 subset with scale/translation/flip/photometric/cutout augmentation. Video keyframes are letterboxed to 160×160 and motion-gated; detections are tracked across time with stable IDs, color buckets, and coarse positions. Pure-Rust inference, zero runtime crates.
-- **Object-Aware Search & UI**: Queries like `red car on the left` or `car without red` match object attributes bound to the same detection (including negation), and video results show labeled boxes on paused matched frames, object chips, and per-track timeline stripes. CLI exposes `--objects` and object/track counts in `--stats`.
-- **Comically Small Footprint**: Zero crates in `Cargo.toml`; stripped release binary is ~1.29 MB including embedded detector weights.
-- **Universal Drag-and-Drop Ingestion**:
-  - **Documents & Code**: `.docx`, `.pptx` (+ speaker notes), `.xlsx`, `.odt`, `.odp`, `.ods`, `.epub`, `.pdf`, `.html`, `.rtf`, `.md`, `.txt`, `.json`, `.yaml`, `.toml`, `.csv`, and 35+ programming languages.
-  - **Archives**: `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.gz` natively in pure Rust (Zip-Slip & zip-bomb guarded), plus `.7z`, `.rar`, `.tar.xz`, `.tar.zst`, `.tar.bz2`, `.xz`, `.zst`, `.bz2`.
-  - **Media**: PNG, BMP, PPM/PGM, and WAV natively in pure Rust; JPEG, WebP, GIF, TIFF, MP3, OGG, FLAC, M4A, OPUS, MP4, MKV, WEBM, MOV, AVI via streaming `ffmpeg`/`ffprobe`. Images and video keyframes run the embedded detector; video keyframe extraction uses adaptive 4/2/1/0.5 fps sampling plus motion gating (≤0.5 s gap while moving, 2 s static heartbeat).
-- **Contextual Instant-Jump Previewers**:
-  - **Text / Code / Office / PDF**: Scrolls directly to the matching sentence/page/slide/line with highlighted passage and matched terms/synonyms.
-  - **Video**: Built-in inline cyberpunk video player opening right at the matched second (e.g., `00:44`) with a magenta relevance heatmap timeline, per-track stripes, labeled object boxes on paused match frames, object chips, and synchronized PipeWire/ALSA audio.
-  - **Audio**: Built-in waveform + magenta relevance envelope + live 16-band pixel EQ player starting right at the matched second.
-  - **Image**: Crisp preview canvas with cyberpunk corner targeting brackets around the neural salient foreground region.
-- **Cyberpunk Minimalist GTK 3 Native UI**: Obsidian dark palette, disciplined electric cyan and hyper magenta signals, integer-scaled pixel-art Cyber-Owl scanner mascot and modality glyphs, full keyboard navigation (`Ctrl+F`, `Ctrl+O`, `↑/↓`, `Space`, `Esc`, `Ctrl+Q`).
+- **Open-Vocabulary Spatial Region Pinpointing (`AskMe-PatchNet` + Multi-Scale Proposals)**:
+  - Queries like `"a tinfoil icon"`, `"silver crinkled foil"`, `"warning triangle"`, `"gold logo crest"`, or `"red car on the left"` localize arbitrary visual elements across **videos, images, and documents (PDF pages, DOCX/PPTX/XLSX/ODF/EPUB embedded images, HTML images)**.
+  - Extracts multi-scale spatial region proposals via O(1) integral images, spectral-residual saliency, dual-threshold connected components, and tight foreground-contour snapping, merged with `AskMe-TinyDet` detections.
+  - Runs **`AskMe-PatchNet`** (`assets/patchnet.amp`, 43.9 KB int8 `AMP1` 6-stage DSConvNet, held-out int8 macro F1 **0.8565**, 0.0004 quantization drop) fused with grounded physical material/specular/contour cues to pinpoint every matching region `[x0, y0, x1, y1]` per frame or page.
+- **Blazing-Fast Hybrid Retrieval (`< 1 ms` median at 2,000 chunks)**:
+  - **C11 AVX2+FMA SIMD Kernels** (`src/native/simd_kernels.c`, compiled via `build.rs` with runtime CPUID dispatch and portable scalar fallback) accelerate `f32`/`int8` dot products, 256-bit POPCNT Hamming scans, and NHWC 1×1 & 3×3 depthwise convolutions.
+  - **Two-Stage Hybrid Engine**: BM25+ inverted term/cluster postings + PatchNet/TinyDet attribute postings + 256-bit POPCNT binary coarse pre-filter + pure-Rust **HNSW** ANN graph (`M=16, M0=32`), fused with **Reciprocal Rank Fusion (RRF, k=60)** and **Multi-Region MaxSim Late Interaction**.
+  - **Separate Clickable Multi-Match Results**: `AskMeIndex::search_matches` lists every distinct matching timestamp, region, page, or passage separately with calibrated relevance thresholds (no bogus `0.0%` noise hits).
+- **Document Visual Ingestion & Bounded OCR**:
+  - Extracts embedded images natively from `.docx`, `.pptx`, `.xlsx`, `.odt`, `.odp`, `.ods`, `.epub`, and local HTML/Markdown images, and renders PDF pages via `pdftoppm` so vector icons, charts, and diagrams inside PDFs are visually searchable and pinpointed.
+  - Runs optional bounded `tesseract` OCR on scanned/image-only PDF pages and text-dense images/video title cards.
+  - Hardened archive & format parsers: verified ZLIB Adler-32 / GZIP CRC-32, bounded external archive extraction, UTF-8-safe slicing, TypeScript `.ts` code detection (never misclassified as MPEG-TS video), EPUB spine order, and aligned XLSX shared strings.
+- **Custom On-Device Object Detector & Tracker (`AskMe-TinyDet`)**:
+  - 113,979-parameter anchor-free FCOS int8 detector (`assets/detector.amw`, 128.6 KB `AMW1`) with SIMD-accelerated inference, active-frame video un-letterboxing, and constant-velocity multi-object tracking.
+- **Optical Pinpoint Bench GTK 3 GUI**:
+  - Crisp **Studio Light** (default) and **Studio Dark** (`Dark`/`Light` toggle or `D`) themes with WCAG >= 4.5:1 contrast, clean action hierarchy, and zero third-party UI crates.
+  - **Flat Clickable Multi-Match Stream**: Cropped visual thumbnails for images, document visuals, and video hit frames, spatial region badges (`Top-Left`, `Bottom-Right`, `00:06`, `Slide Img`), and live Sieve-Filter modality counts.
+  - **Precision Spatial & Temporal Inspector**: Vermilion corner-bracket pinpoint overlays, **2× Optical Loupe Zoom** inset for small visual targets, multi-match clickable pin timeline scrubber with timestamps, `24px` clickable Document Match Minimap, and synchronous/cached + generation-tagged async previews.
+  - Attribution footer: `a project by yunusemrevurgun.com, part of his Penguin Apps collection`.
 
 ## Quick Start
 
@@ -29,10 +34,10 @@ Drag and drop files, recursive folders, archives, PDFs, Office decks, source cod
 ./run.sh
 ```
 
-You can also pass files or folders directly:
+Pass files/folders or `--dark`:
 
 ```bash
-./run.sh ~/Documents ~/Videos/wildlife.mp4
+./run.sh --dark ~/Documents ~/Videos/demo.mp4
 ```
 
 ### Install as a native Linux desktop app
@@ -41,58 +46,48 @@ You can also pass files or folders directly:
 ./install.sh
 ```
 
-Installs `~/.local/bin/askme`, `~/.local/share/applications/askme.desktop`, and `~/.local/share/icons/hicolor/scalable/apps/askme.svg`. Launch from your Ubuntu/GNOME app menu ("AskMe") or by running `askme`. Remove anytime with `./uninstall.sh`.
+Installs `~/.local/bin/askme`, `~/.local/share/applications/askme.desktop`, and `~/.local/share/icons/hicolor/scalable/apps/askme.svg`. Remove anytime with `./uninstall.sh`.
 
 ### Headless CLI mode
 
 ```bash
-./run.sh --cli --add ./my_folder --query "bird at night and angry" --objects
+./run.sh --cli --add ./my_folder --query "a tinfoil icon" --objects
 ./run.sh --cli --stats
 ./run.sh --cli --clear
-./run.sh --bench                      # JSON: weights/binary size, latency, index growth
-./run.sh --bench-video ~/clip.mp4     # adds video ingest/detection/track stats
+./run.sh --bench
+./run.sh --bench-video ~/clip.mp4
 ```
 
 ## Requirements (Linux)
 
-- Rust toolchain (`rustc` / `cargo`, edition 2021)
-- GTK 3 & Cairo runtime libraries (pre-installed on Ubuntu / GNOME / Xfce desktops)
-- Optional runtime helpers for extended formats and playback: `ffmpeg`, `ffprobe`, `pw-play` (or `aplay`), `pdftotext`, `7z`, `mpv`
+- Rust toolchain (`rustc` / `cargo`, edition 2021) + C compiler (`cc`/`gcc`/`clang`, optional for AVX2 SIMD; falls back cleanly to scalar Rust)
+- GTK 3, Cairo & Pango runtime libraries
+- Optional runtime helpers for extended formats, PDF visual rendering, OCR, and playback: `ffmpeg`, `ffprobe`, `pdftoppm`, `pdftotext`, `tesseract`, `pw-play` (or `aplay`), `7z`, `mpv`
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module map, zero-dependency design, threading, persistence (`AKM2`, legacy `AKM1` load), detector runtime, and safety boundaries.
-- [docs/MATH_AND_ML.md](docs/MATH_AND_ML.md) — Mathematical specification of `ScatNet-2D`, `AudioScatNet-1D`, `TextHD-Net`, InfoNCE alignment, `AskMe-TinyDet` FCOS detector and int8 `AMW1` format, tracker, object-bound ranking, and `AKM2`.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module map, C11 AVX2 SIMD bridge, `AKM3` store (with `AKM1`/`AKM2` backward compatibility), document visual ingestion, threading, and GUI architecture.
+- [docs/MATH_AND_ML.md](docs/MATH_AND_ML.md) — Mathematical specification of `AskMe-PatchNet` (`AMP1`), Multi-Scale Region Proposals, HNSW + 256-bit POPCNT + BM25+ + RRF + Multi-Region MaxSim, `ScatNet-2D`, `AudioScatNet-1D`, `TextHD-Net`, InfoNCE alignment, and `AskMe-TinyDet`.
 
 ## Measured Benchmarks (this machine)
 
-Recorded in `docs/benchmarks_final.json` (AMD Ryzen 5 7530U, CPU-only):
+Recorded on AMD Ryzen 5 7530U (6C/12T, CPU-only, `C-AVX2+FMA`):
 
-| Metric | Measured | Budget |
-|---|---|---|
-| Detector weights (`assets/detector.amw`) | 128,629 B | ≤ 1.2 MB |
-| Stripped release binary | 1,291,032 B | ≤ 2.5 MB |
-| Detector latency single-thread p95 @160×160 | 5.18 ms | — |
-| Detector latency 4 concurrent workers p95 | 8.21 ms | ≤ 25 ms |
-| Dense index growth (16 objects/chunk) | 1.445× | ≤ 1.6× |
-| Held-out COCO-20 val mAP@0.5 (v4 epoch 8, 600 images) | **0.053** | — |
-| Video ingest (50 s fixture) | 449 ms, 32 keyframes, 155 detections, 16 tracks | — |
-
-### Accuracy (measured, honest)
-
-The detector is a from-scratch 114k-parameter model trained on our local 20,000-image/600-val 20-class COCO 2017 subset and exported with int8 weights. On the fixed held-out 600-image COCO-20 validation split it reaches **mAP@0.5 0.053**, precision@0.25 0.071, recall@0.25 0.232 (up from v3's 0.011 / 0.032 / 0.138, a 4.8x mAP improvement), with 18 of 20 classes > 0 AP (person 0.157, tv 0.221, bus 0.180, cat 0.123, laptop 0.089, cow 0.049). It is **not COCO SOTA** and still far below the project's aspirational 0.20 mAP floor and large pretrained detectors: precision is low (many false positives at score 0.25) and rare/small classes remain weak. The pipeline, tracker, UI and index are functional and verified end-to-end on real-image and real-video fixtures (`tests/detector_accuracy.rs`); closing the remaining accuracy gap needs more training epochs/data and a stronger model within the size/latency budget. Never treat the benchmark as SOTA accuracy.
-
-### Training Provenance
-
-- Dataset: COCO 2017 (cocodataset.org) 20-class subset (person, bicycle, car, motorcycle, bus, truck, bird, cat, dog, horse, sheep, cow, bottle, chair, potted plant, tv, laptop, cell phone, book, clock); 20,000 train / 600 held-out val images; annotations CC BY 4.0, images under their Flickr licenses; cached letterboxed 160×160 at `/tmp/askme-data` (dev-only).
-- Tooling: `tools/detector/{data.py,model.py,train.py,export.py}` (dev-only Python/PyTorch; not linked into the Rust binary).
-- `assets/detector.amw` sha256 `ff58200b65bacaf3ba9cb73a46f12acf603b746e95337664fcd85875ef5161f3`; metrics copied from training run (v4 best epoch 8 of augmented run, 20k uniform images).
-- Accuracy regression gates: `scripts/accuracy_gate.sh` runs `tests/detector_accuracy.rs` (8 real COCO val photos + a real-content video through the full ingest pipeline, asserting class + IoU≥0.5 + score) and, when the dev cache and checkpoint are present, `tools/detector/eval_coco.py` against `docs/accuracy_baseline.json` (held-out mAP/P/R + per-class floors).
-- Weights are trained from random initialization; no downloaded or distilled pretrained weights are used.
-- Architecture note: the detector stem is a learned strided 3×3 convolution (the project's Gabor wavelet scattering remains in the visual encoder `src/ml/vision_net.rs`), followed by a depthwise-separable backbone, 3-level FPN, and FCOS head.
+| Metric | Measured |
+| --- | --- |
+| Stripped release binary (total) | **1.85 MB** (1,850,256 B) |
+| `AskMe-PatchNet` weights (`assets/patchnet.amp`) | **43,944 B** (43 KB int8 `AMP1`) |
+| `AskMe-TinyDet` weights (`assets/detector.amw`) | **128,629 B** (126 KB int8 `AMW1`) |
+| `AskMe-PatchNet` held-out val macro F1 (int8) | **0.8565** (`metallic_foil` 0.9720, `chart_diagram` 1.0000, `warning_sign` 0.9565) |
+| 2,000-chunk hybrid search latency (median / p95) | **0.87 ms** / **1.30 ms** |
+| Multi-location image / video / doc pinpoint search | **0.10–0.26 ms** |
+| `AskMe-TinyDet` latency 4-thread p95 @160×160 | **7.59 ms** |
+| `AskMe-TinyDet` held-out COCO-20 val mAP@0.5 (int8) | **0.0527** (FP32 0.0531; honest compact baseline) |
 
 ## Testing
 
 ```bash
+cargo clippy --release --all-targets -- -D warnings
 cargo test --release -- --nocapture
+bash scripts/accuracy_gate.sh
 ```

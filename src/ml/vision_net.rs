@@ -324,8 +324,63 @@ impl VisionNet {
                 .clamp(0.0, 1.0);
         p[Axis::IndoorArtificial as usize] =
             (rectilinear * 0.65 * (1.0 - sky_top) * (1.0 - foliage_bot)).clamp(0.0, 1.0);
+        // Detect flat solid / graphic title-card backgrounds so a blue slide or
+        // banner with crisp white text is NOT misclassified as natural ocean water.
+        let mut border_r = 0.0f32;
+        let mut border_g = 0.0f32;
+        let mut border_b = 0.0f32;
+        let mut border_n = 0.0f32;
+        for y in 0..GRID {
+            for x in 0..GRID {
+                if !(3..GRID - 3).contains(&y) || !(3..GRID - 3).contains(&x) {
+                    let off = (y * GRID + x) * 3;
+                    border_r += rgb[off] as f32;
+                    border_g += rgb[off + 1] as f32;
+                    border_b += rgb[off + 2] as f32;
+                    border_n += 1.0;
+                }
+            }
+        }
+        let inv_bn = 1.0 / border_n.max(1.0);
+        border_r *= inv_bn;
+        border_g *= inv_bn;
+        border_b *= inv_bn;
+        let mut flat_fill_cnt = 0.0f32;
+        let mut local_diff_sum = 0.0f32;
+        let mut local_diff_cnt = 0.0f32;
+        for y in 0..GRID {
+            for x in 0..GRID {
+                let off = (y * GRID + x) * 3;
+                let dr = rgb[off] as f32 - border_r;
+                let dg = rgb[off + 1] as f32 - border_g;
+                let db = rgb[off + 2] as f32 - border_b;
+                if dr * dr + dg * dg + db * db < 24.0 * 24.0 {
+                    flat_fill_cnt += 1.0;
+                }
+                if x + 1 < GRID && y + 1 < GRID {
+                    let c0 = luma[y * GRID + x];
+                    let cx = (luma[y * GRID + x + 1] - c0).abs();
+                    let cy = (luma[(y + 1) * GRID + x] - c0).abs();
+                    // Natural water has continuous subtle ripples (0.01..0.14), unlike flat solid pixels (0)
+                    // or hard binary text edges (>0.30).
+                    if cx > 0.008 && cx < 0.18 || cy > 0.008 && cy < 0.18 {
+                        local_diff_sum += 1.0;
+                    }
+                    local_diff_cnt += 1.0;
+                }
+            }
+        }
+        let flat_fill_frac = flat_fill_cnt * inv_n;
+        let natural_ripple_frac = local_diff_sum / local_diff_cnt.max(1.0);
+        let graphic_card_score = ((flat_fill_frac - 0.45).max(0.0) * 1.9
+            * (1.0 - (natural_ripple_frac * 3.0).clamp(0.0, 1.0))
+            + row_periodicity * 0.55)
+            .clamp(0.0, 1.0);
+
         p[Axis::DocumentTextUi as usize] =
-            (row_periodicity * 0.7 + (bright_px * contrast_score * rectilinear) * 0.5)
+            (row_periodicity * 0.7
+                + (bright_px * contrast_score * rectilinear) * 0.5
+                + graphic_card_score * 0.55)
                 .clamp(0.0, 1.0);
         p[Axis::OrganicBiological as usize] =
             (organic * 0.55 + morph.non_circularity * 0.45).clamp(0.0, 1.0);
@@ -362,10 +417,14 @@ impl VisionNet {
                 .clamp(0.0, 1.0);
         p[Axis::FoliageNature as usize] =
             (foliage_bot * 2.4 + p[Axis::ColorGreen as usize] * 0.45 * organic).clamp(0.0, 1.0);
-        p[Axis::WaterOcean as usize] =
-            (water_bot * 2.4 + p[Axis::ColorBlue as usize] * 0.35 * (1.0 - diag_ratio)
-                + p[Axis::ColorCyan as usize] * 0.35)
-                .clamp(0.0, 1.0);
+        let water_raw = water_bot * 2.4
+            + p[Axis::ColorBlue as usize] * 0.35 * (1.0 - diag_ratio)
+            + p[Axis::ColorCyan as usize] * 0.35;
+        let natural_water_gate = ((1.0 - graphic_card_score * 0.90)
+            * (1.0 - row_periodicity * 0.70)
+            * (natural_ripple_frac * 5.0 + 0.12).clamp(0.0, 1.0))
+            .clamp(0.0, 1.0);
+        p[Axis::WaterOcean as usize] = (water_raw * natural_water_gate).clamp(0.0, 1.0);
         p[Axis::FireFlame as usize] = (fire_px * 7.0).clamp(0.0, 1.0);
         p[Axis::VehicleMachine as usize] =
             (rectilinear * 0.5 * p[Axis::MonochromeMetal as usize] + motion.mean_speed * 0.45)
@@ -429,6 +488,10 @@ impl VisionNet {
                 .clamp(0.0, 1.0);
         p[Axis::DomainTechCode as usize] =
             (p[Axis::DocumentTextUi as usize] * night_score * 1.2).clamp(0.0, 1.0);
+        p[Axis::DomainArtMedia as usize] =
+            (p[Axis::DomainArtMedia as usize]
+                .max(graphic_card_score * 0.85 * p[Axis::VividSaturated as usize].max(0.45)))
+            .clamp(0.0, 1.0);
 
         // 5. Build 96-D Structural Scattering + Spatial Color Descriptor
         let mut raw_struct = [0.0f32; 96];
@@ -961,4 +1024,44 @@ fn spectral_saliency_and_morphology(
             fg_warm_hotspot,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blue_title_card_prefers_document_over_ocean_water() {
+        let w = 160usize;
+        let h = 90usize;
+        let mut data = vec![0u8; w * h * 3];
+        for px in data.chunks_exact_mut(3) {
+            px[0] = 18;
+            px[1] = 75;
+            px[2] = 205;
+        }
+        // Crisp horizontal white title bars
+        for row in [24, 38, 52, 66] {
+            for y in row..(row + 5) {
+                for x in 28..132 {
+                    if (x / 7) % 4 != 0 {
+                        let off = (y * w + x) * 3;
+                        data[off] = 250;
+                        data[off + 1] = 250;
+                        data[off + 2] = 255;
+                    }
+                }
+            }
+        }
+        let img = RgbImage { width: w, height: h, data };
+        let aligner = CrossModalAligner::new();
+        let net = VisionNet::new();
+        let (_, p, _) = net.encode_image(&img, &aligner);
+        let water = p[Axis::WaterOcean as usize];
+        let doc = p[Axis::DocumentTextUi as usize];
+        assert!(
+            doc > water,
+            "blue title card should score higher on DocumentTextUi ({doc:.3}) than WaterOcean ({water:.3})"
+        );
+    }
 }

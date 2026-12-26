@@ -64,6 +64,9 @@ fn main() {
                 bench_video = Some(PathBuf::from(&args[i]));
             }
             "--muted" => start_muted = true,
+            "--dark" => {
+                // Handled by `run_gui` to start in Studio Dark theme.
+            }
             "--index" if i + 1 < args.len() => {
                 i += 1;
                 index_path = Some(PathBuf::from(&args[i]));
@@ -164,36 +167,56 @@ fn run_cli(
     if show_stats {
         let (nf, nc) = index.counts();
         let n_obj: usize = index.chunks.iter().map(|c| c.objects.len()).sum();
+        let n_reg: usize = index.chunks.iter().map(|c| c.regions.len()).sum();
         let n_tr: usize = index.files.iter().map(|f| f.tracks.len()).sum();
         println!(
-            "Index: {} | {} files | {} chunks | {} object detections | {} tracks | {:.1} KB quantized vectors",
+            "Index: {} | {} files | {} chunks | {} objects | {} regions | {} tracks | {:.1} KB quantized vectors | SIMD: {}",
             index_path.display(),
             nf,
             nc,
             n_obj,
+            n_reg,
             n_tr,
-            index.vector_bytes() as f64 / 1024.0
+            index.vector_bytes() as f64 / 1024.0,
+            askme::ml::simd::simd_backend_name()
         );
     }
 
     if let Some(q) = query {
-        let t0 = Instant::now();
-        let results = index.search(&q, &encoder, None, 15);
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        println!("\nQuery: \"{q}\" ({} matches in {:.2} ms)", results.len(), ms);
-        for (rank, r) in results.iter().enumerate() {
+        let resp = index.search_matches(&q, &encoder, None, 40);
+        let ms = resp.elapsed_us as f64 / 1000.0;
+        println!(
+            "\nQuery: \"{q}\" ({} matches across {} files in {:.2} ms)",
+            resp.matches.len(),
+            resp.total_files_matched,
+            ms
+        );
+        for (rank, m) in resp.matches.iter().enumerate() {
+            let bbox_str = match m.hit.matched_bbox {
+                Some(b) => format!("  bbox=[{:.2},{:.2},{:.2},{:.2}]", b[0], b[1], b[2], b[3]),
+                None => String::new(),
+            };
+            let reg_str = match m.hit.region_label.as_deref() {
+                Some(lbl) if !lbl.is_empty() => format!("  region=\"{lbl}\""),
+                _ => String::new(),
+            };
+            let multi_str = if m.total_hits_in_file > 1 {
+                format!(" [{}/{}]", m.hit_index_in_file + 1, m.total_hits_in_file)
+            } else {
+                String::new()
+            };
             println!(
-                "  {}. [{:4}] {:5.1}%  {}  @ {}  ({})",
+                "  {}. [{:4}] {:5.1}%  {}{multi_str}  @ {}{bbox_str}{reg_str}  ({})",
                 rank + 1,
-                r.modality.short_tag(),
-                r.score * 100.0,
-                r.display_name,
-                r.best_hit.location,
-                r.best_hit.reasons.join(", ")
+                m.modality.short_tag(),
+                m.score * 100.0,
+                m.display_name,
+                m.hit.location,
+                m.hit.reasons.join(", ")
             );
-            println!("     {}", r.best_hit.span.snippet);
+            println!("     {}", m.hit.span.snippet);
             if show_objects {
-                for o in &r.best_hit.objects {
+                for o in &m.hit.objects {
                     println!(
                         "     obj: {} {:.0}% bbox=[{:.2},{:.2},{:.2},{:.2}] color={} track=#{}",
                         askme::ml::detect::class_name(o.class_id),
@@ -206,16 +229,18 @@ fn run_cli(
                         o.track_id
                     );
                 }
-                for tr in &r.tracks {
-                    println!(
-                        "     track #{}: {} {:.2}s–{:.2}s hits={} max={:.0}%",
-                        tr.track_id,
-                        askme::ml::detect::class_name(tr.class_id),
-                        tr.first_sec,
-                        tr.last_sec,
-                        tr.hits,
-                        tr.max_score * 100.0
-                    );
+                if m.hit_index_in_file == 0 {
+                    for tr in &m.tracks {
+                        println!(
+                            "     track #{}: {} {:.2}s–{:.2}s hits={} max={:.0}%",
+                            tr.track_id,
+                            askme::ml::detect::class_name(tr.class_id),
+                            tr.first_sec,
+                            tr.last_sec,
+                            tr.hits,
+                            tr.max_score * 100.0
+                        );
+                    }
                 }
             }
         }
@@ -425,6 +450,7 @@ fn run_bench(video: Option<&std::path::Path>) {
     println!("  \"model\": \"AskMe-TinyDet-v4-FCOS\",");
     println!("  \"input_size\": 160,");
     println!("  \"classes\": 20,");
+    println!("  \"simd_backend\": \"{}\",", json_escape(askme::ml::simd::simd_backend_name()));
     println!("  \"cpu\": \"{}\",", json_escape(&cpu_model()));
     println!("  \"weights_bytes\": {weights_bytes},");
     println!("  \"binary_bytes\": {exe_bytes},");

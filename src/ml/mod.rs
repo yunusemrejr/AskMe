@@ -10,14 +10,19 @@ pub mod audio_net;
 pub mod concepts;
 pub mod detect;
 pub mod fft;
+pub mod patch_net;
 pub mod projection;
+pub mod regions;
+pub mod simd;
 pub mod tensor;
 pub mod text_net;
 pub mod vision_net;
 
 use audio_net::{AudioNet, AudioSummary};
 use detect::{Detection, Detector};
+use patch_net::PatchNet;
 use projection::{fuse_multimodal_streams, CrossModalAligner};
+use regions::{propose_and_encode_regions, VisualRegion};
 use tensor::{EMBED_DIM, PERCEPTUAL_DIM};
 use text_net::{QueryEncoding, TextHDNet};
 use vision_net::{MotionCue, RgbImage, VisionNet, VisualSummary};
@@ -75,6 +80,7 @@ pub struct AskMeEncoder {
     pub vision: VisionNet,
     pub audio: AudioNet,
     pub detector: Detector,
+    pub patch_net: PatchNet,
 }
 
 impl AskMeEncoder {
@@ -86,6 +92,7 @@ impl AskMeEncoder {
             vision: VisionNet::new(),
             audio: AudioNet::new(),
             detector: Detector::new(),
+            patch_net: PatchNet::new(),
         }
     }
 
@@ -112,6 +119,16 @@ impl AskMeEncoder {
     /// AskMe-TinyDet neural detector.
     pub fn detect_objects(&self, img: &RgbImage) -> Vec<Detection> {
         self.detector.detect(img)
+    }
+
+    /// Proposes salient/icon/object visual regions and encodes their material,
+    /// form, shape, color, and position attributes with AskMe-PatchNet + physical cues.
+    pub fn extract_regions(
+        &self,
+        img: &RgbImage,
+        detections: &[Detection],
+    ) -> Vec<VisualRegion> {
+        propose_and_encode_regions(img, detections, &self.patch_net, 8)
     }
 
     /// Encodes a 16 kHz mono audio window.
