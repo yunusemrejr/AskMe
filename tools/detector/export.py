@@ -131,7 +131,7 @@ def export_checkpoint(checkpoint: str, out_path: str, metrics_path: str | None =
             metrics = None
     meta = {
         "format": "AMW1",
-        "model": "AskMe-TinyDet-v3 (DSConv-FPN-FCOS)",
+        "model": "AskMe-TinyDet-v4 (DSConv-FPN-FCOS)",
         "input_size": INPUT_SIZE,
         "classes": CLASS_NAMES,
         "strides": list(STRIDES),
@@ -151,10 +151,12 @@ def export_checkpoint(checkpoint: str, out_path: str, metrics_path: str | None =
                 "source": "https://cocodataset.org/ (train2017 + val2017)",
                 "annotations_license": "CC BY 4.0",
                 "images_license": "Flickr per-image licenses as listed by COCO",
-                "train_images": 3000,
+                "train_images": 20000,
                 "val_images": 600,
                 "classes": CLASS_NAMES,
                 "selection_seed": {"train": 1701, "val": 1702},
+                "sampling": "uniform images (no class-balanced oversampling)",
+                "augmentation": "random zoom-in crop/translation, horizontal/vertical flip, brightness/contrast, desaturation, cutout",
                 "cache_sha256": "not-shipped; dev-only cache built from COCO downloads",
             },
             "metrics": metrics,

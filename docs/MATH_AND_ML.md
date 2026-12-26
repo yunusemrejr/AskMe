@@ -54,7 +54,7 @@ Shrinking vector storage **4×** (260 bytes/chunk) while keeping >95% recall@10 
 - **Temporal Peak Coalescing**: Adjacent matching timestamps within `2.5 s` are coalesced to surface the exact peak second (e.g., `00:44`) while preserving secondary distinct moments and exporting a 96-bin relevance heatmap for the GUI scrubber.
 
 
-## 7. Custom Detector (`AskMe-TinyDet v3`, AMW1 int8)
+## 7. Custom Detector (`AskMe-TinyDet v4`, AMW1 int8)
 
 **Architecture (trained from random initialization, ~114k parameters).**
 - Stem: 3×3 stride-2 conv (3→32) + BatchNorm + ReLU6.
@@ -63,7 +63,7 @@ Shrinking vector storage **4×** (260 bytes/chunk) while keeping >95% recall@10 
 - Shared FCOS-style per-scale head (`dwise 64→64 → pw 64→64 → cls[20], box[4], ctr[1]`) on grids `20×20` (stride 8), `10×10` (stride 16), `5×5` (stride 32).
 
 **Targets & loss.** Each GT is assigned to one scale by `max(w,h)` in 160 px: `<=30` stride 8, `<=76` stride 16, else stride 32. Positive cells lie inside the box within `1.5·stride` of the box center; if none qualify the center cell is used. Each positive predicts `l,t,r,b = exp(raw)` in stride units, a one-hot class target, and centerness `sqrt((min(l,r)/max(l,r))·(min(t,b)/max(t,b)))`.
-Loss = focal classification (sum over all anchors, α=0.25, γ=2, normalized by positive count) + `2·GIoU + 0.5·L1` box loss + BCE centerness loss on positives. Optimizer AdamW, warmup + cosine LR, horizontal/vertical flip and photometric jitter augmentation, class-balanced image sampling.
+Loss = focal classification (sum over all anchors, α=0.25, γ=2, normalized by positive count) + `2·GIoU + 0.5·L1` box loss + BCE centerness loss on positives. Optimizer AdamW, warmup + cosine LR, uniform image sampling (no class-balanced oversampling, which hurt held-out mAP), and augmentation: random zoom-in crop/square window with translation (scale 0.90–1.35, batched `grid_sample`; boxes transformed as `(coord-origin)*s`), horizontal/vertical flips, brightness/contrast/desaturation jitter, and cutout. Trained 6 epochs over 20,000 COCO-20 images (batch 32, AdamW lr 3e-3 cosine, uniform sampling) then 8 augmented fine-tune epochs at lr 1.5e-3 (best held-out checkpoint epoch 8: mAP@0.5 0.053, P@0.25 0.071, R@0.25 0.232; 4.8x v3's 0.011).
 
 **Decode & NMS.** For cell `(gx,gy)` on grid `g`: `x0=(gx+0.5-l)/g`, etc., score `sqrt(sigmoid(cls)·sigmoid(ctr))`. Per-class NMS (`iou_thr=0.45`, threshold 0.25, top-16) preserves overlapping objects of different classes.
 

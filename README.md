@@ -7,7 +7,7 @@ Drag and drop files, recursive folders, archives, PDFs, Office decks, source cod
 ## Highlights
 
 - **Zero External ML Libraries & Zero Pretrained Checkpoints**: Every tensor kernel, 1D/2D Radix-2 FFT, Gabor Wavelet Scattering CNN (`ScatNet-2D`), 1D Spectro-Temporal Bioacoustic Chirp/YIN/Roughness CNN (`AudioScatNet-1D`), Hyperdimensional Subword SwiGLU Text Encoder (`TextHD-Net`), InfoNCE-calibrated `CrossModalAligner`, and Int8 quantized index is built directly in Rust.
-- **Custom On-Device Object Detector & Tracker**: `AskMe-TinyDet` v3 is an anchor-free FCOS-style int8 detector (depthwise-separable CNN backbone, 3-level FPN, 113,979 parameters, 128,629-byte `AMW1` weights) trained from random initialization by `tools/detector/` on a 20-class COCO 2017 subset. Video keyframes are letterboxed to 160×160 and motion-gated; detections are tracked across time with stable IDs, color buckets, and coarse positions. Pure-Rust inference, zero runtime crates.
+- **Custom On-Device Object Detector & Tracker**: `AskMe-TinyDet` v4 is an anchor-free FCOS-style int8 detector (depthwise-separable CNN backbone, 3-level FPN, 113,979 parameters, 128,629-byte `AMW1` weights) trained from random initialization by `tools/detector/` on a 20,000-image / 20-class COCO 2017 subset with scale/translation/flip/photometric/cutout augmentation. Video keyframes are letterboxed to 160×160 and motion-gated; detections are tracked across time with stable IDs, color buckets, and coarse positions. Pure-Rust inference, zero runtime crates.
 - **Object-Aware Search & UI**: Queries like `red car on the left` or `car without red` match object attributes bound to the same detection (including negation), and video results show labeled boxes on paused matched frames, object chips, and per-track timeline stripes. CLI exposes `--objects` and object/track counts in `--stats`.
 - **Comically Small Footprint**: Zero crates in `Cargo.toml`; stripped release binary is ~1.29 MB including embedded detector weights.
 - **Universal Drag-and-Drop Ingestion**:
@@ -72,21 +72,22 @@ Recorded in `docs/benchmarks_final.json` (AMD Ryzen 5 7530U, CPU-only):
 |---|---|---|
 | Detector weights (`assets/detector.amw`) | 128,629 B | ≤ 1.2 MB |
 | Stripped release binary | 1,291,032 B | ≤ 2.5 MB |
-| Detector latency single-thread p95 @160×160 | 5.02 ms | — |
-| Detector latency 4 concurrent workers p95 | 6.13 ms | ≤ 25 ms |
+| Detector latency single-thread p95 @160×160 | 5.18 ms | — |
+| Detector latency 4 concurrent workers p95 | 8.21 ms | ≤ 25 ms |
 | Dense index growth (16 objects/chunk) | 1.445× | ≤ 1.6× |
-| Held-out COCO-20 val mAP@0.5 (v3 epoch 15, 600 images) | **0.011** | — |
-| Video ingest (50 s synthetic fixture) | 410 ms, 32 keyframes, 144 detections, 16 tracks | — |
+| Held-out COCO-20 val mAP@0.5 (v4 epoch 8, 600 images) | **0.053** | — |
+| Video ingest (50 s fixture) | 449 ms, 32 keyframes, 155 detections, 16 tracks | — |
 
-### Accuracy Limitation (honest)
+### Accuracy (measured, honest)
 
-The detector is a from-scratch 114k-parameter model trained only on our local 3,000-image/600-val 20-class COCO 2017 subset and exported with int8 weights. Its held-out mAP@0.5 is **0.011** (precision@0.25 0.032, recall 0.138); it is **not COCO SOTA** and far below large pretrained detectors. The pipeline, tracker, UI and index are functional and verified end-to-end, but detection accuracy remains the main gap; it would require substantially more training steps/data and a stronger model within the size/latency budget to become competitive. Never treat the benchmark as SOTA accuracy.
+The detector is a from-scratch 114k-parameter model trained on our local 20,000-image/600-val 20-class COCO 2017 subset and exported with int8 weights. On the fixed held-out 600-image COCO-20 validation split it reaches **mAP@0.5 0.053**, precision@0.25 0.071, recall@0.25 0.232 (up from v3's 0.011 / 0.032 / 0.138, a 4.8x mAP improvement), with 18 of 20 classes > 0 AP (person 0.157, tv 0.221, bus 0.180, cat 0.123, laptop 0.089, cow 0.049). It is **not COCO SOTA** and still far below the project's aspirational 0.20 mAP floor and large pretrained detectors: precision is low (many false positives at score 0.25) and rare/small classes remain weak. The pipeline, tracker, UI and index are functional and verified end-to-end on real-image and real-video fixtures (`tests/detector_accuracy.rs`); closing the remaining accuracy gap needs more training epochs/data and a stronger model within the size/latency budget. Never treat the benchmark as SOTA accuracy.
 
 ### Training Provenance
 
-- Dataset: COCO 2017 (cocodataset.org) 20-class subset (person, bicycle, car, motorcycle, bus, truck, bird, cat, dog, horse, sheep, cow, bottle, chair, potted plant, tv, laptop, cell phone, book, clock); annotations CC BY 4.0, images under their Flickr licenses; cached letterboxed 160×160 at `/tmp/askme-data`.
+- Dataset: COCO 2017 (cocodataset.org) 20-class subset (person, bicycle, car, motorcycle, bus, truck, bird, cat, dog, horse, sheep, cow, bottle, chair, potted plant, tv, laptop, cell phone, book, clock); 20,000 train / 600 held-out val images; annotations CC BY 4.0, images under their Flickr licenses; cached letterboxed 160×160 at `/tmp/askme-data` (dev-only).
 - Tooling: `tools/detector/{data.py,model.py,train.py,export.py}` (dev-only Python/PyTorch; not linked into the Rust binary).
-- `assets/detector.amw` sha256 `711c23a2eb9da72ad2b9dd25e3c196511a5150142dadff49f22e0022ded36572`; metrics copied from training run (v3 best epoch 15).
+- `assets/detector.amw` sha256 `ff58200b65bacaf3ba9cb73a46f12acf603b746e95337664fcd85875ef5161f3`; metrics copied from training run (v4 best epoch 8 of augmented run, 20k uniform images).
+- Accuracy regression gates: `scripts/accuracy_gate.sh` runs `tests/detector_accuracy.rs` (8 real COCO val photos + a real-content video through the full ingest pipeline, asserting class + IoU≥0.5 + score) and, when the dev cache and checkpoint are present, `tools/detector/eval_coco.py` against `docs/accuracy_baseline.json` (held-out mAP/P/R + per-class floors).
 - Weights are trained from random initialization; no downloaded or distilled pretrained weights are used.
 - Architecture note: the detector stem is a learned strided 3×3 convolution (the project's Gabor wavelet scattering remains in the visual encoder `src/ml/vision_net.rs`), followed by a depthwise-separable backbone, 3-level FPN, and FCOS head.
 

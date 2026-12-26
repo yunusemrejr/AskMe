@@ -181,28 +181,89 @@ def compute_loss(outputs, targets):
     return total, cls_l.detach(), box_l.detach(), ctr_l.detach()
 
 
-def make_batch(imgs_np, boxes_list, idxs, augment=True):
+def apply_zoom_aug(x, boxes_used, rng, p=0.75):
+    """Apply a batched random zoom-in crop (with translation) to CHW images.
+
+    For each image we sample a square window side `cw = 1/s` (s in [0.90, 1.35])
+    and origin `(xo, yo)`, then bilinearly resample the window to the full input
+    canvas. Boxes transform as `(coord - origin) * s`, clipped to [0, 1]; boxes
+    shrunk below 0.4% of the canvas on either axis are dropped. Because the
+    window can extend past the image for s < 1, border pixels are replicated.
+    """
+    thetas = []
+    out_boxes = []
+    for bi, bs in enumerate(boxes_used):
+        if rng.random() < p:
+            s = float(rng.uniform(0.90, 1.35))
+            cw = 1.0 / s
+            lo, hi = min(0.0, 1.0 - cw), max(0.0, 1.0 - cw)
+            xo = float(rng.uniform(lo, hi))
+            yo = float(rng.uniform(lo, hi))
+            nb = []
+            for c, x0, y0, x1, y1 in bs:
+                nx0 = max(0.0, min(1.0, (x0 - xo) * s))
+                ny0 = max(0.0, min(1.0, (y0 - yo) * s))
+                nx1 = max(0.0, min(1.0, (x1 - xo) * s))
+                ny1 = max(0.0, min(1.0, (y1 - yo) * s))
+                if nx1 - nx0 > 0.004 and ny1 - ny0 > 0.004:
+                    nb.append((c, nx0, ny0, nx1, ny1))
+            bs = nb
+            thetas.append([cw, 0.0, 2.0 * xo + cw - 1.0, 0.0, cw, 2.0 * yo + cw - 1.0])
+        else:
+            thetas.append([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+        out_boxes.append(bs)
+    theta = torch.tensor(thetas, dtype=torch.float32).reshape(len(boxes_used), 2, 3)
+    grid = torch.nn.functional.affine_grid(theta, x.shape, align_corners=False)
+    x = torch.nn.functional.grid_sample(x, grid, mode="bilinear", padding_mode="border", align_corners=False)
+    return x, out_boxes
+
+
+def make_batch(imgs_np, boxes_list, idxs, augment=True, zoom_aug=True):
     arr = imgs_np[idxs].astype(np.float32) / 127.5 - 1.0
     x = torch.from_numpy(arr).permute(0, 3, 1, 2).contiguous()
     boxes_used = []
     if augment:
         rng = np.random.default_rng()
-        for bi, idx in enumerate(idxs):
-            bs = list(boxes_list[idx])
-            if rng.random() < 0.5:
-                # Horizontal flip on a CHW image: width axis is dim 2; mirror x boxes accordingly.
-                x[bi] = torch.flip(x[bi], dims=[2])
-                bs = [(c, 1.0 - x1, y0, 1.0 - x0, y1) for (c, x0, y0, x1, y1) in bs]
-            if rng.random() < 0.25:
-                # Vertical flip: for a single CHW image the height axis is dim 1.
-                x[bi] = torch.flip(x[bi], dims=[1])
-                bs = [(c, x0, 1.0 - y1, x1, 1.0 - y0) for (c, x0, y0, x1, y1) in bs]
-            boxes_used.append(bs)
-            gain = float(rng.uniform(0.86, 1.16))
-            bias = float(rng.uniform(-0.07, 0.07))
-            contrast = float(rng.uniform(0.88, 1.14))
-            mean = x[bi].mean()
-            x[bi] = ((x[bi] - mean) * contrast + mean) * gain + bias
+        # Batched random zoom-in crop (implies random translation too). Sampling
+        # random square windows makes the detector scale/translation robust, which
+        # both helps small-object recall and makes crop/tile inference valid.
+        if zoom_aug:
+            x, boxes_used = apply_zoom_aug(x, [list(boxes_list[idx]) for idx in idxs], rng)
+            for bi in range(len(idxs)):
+                bs = boxes_used[bi]
+                if rng.random() < 0.5:
+                    x[bi] = torch.flip(x[bi], dims=[2])
+                    bs = [(c, 1.0 - x1, y0, 1.0 - x0, y1) for (c, x0, y0, x1, y1) in bs]
+                if rng.random() < 0.15:
+                    x[bi] = torch.flip(x[bi], dims=[1])
+                    bs = [(c, x0, 1.0 - y1, x1, 1.0 - y0) for (c, x0, y0, x1, y1) in bs]
+                gain = float(rng.uniform(0.84, 1.18))
+                bias = float(rng.uniform(-0.08, 0.08))
+                contrast = float(rng.uniform(0.86, 1.16))
+                gray = float(rng.uniform(0.82, 1.18))
+                mean = x[bi].mean()
+                x[bi] = ((x[bi] - mean) * contrast + mean) * gain + bias
+                if rng.random() < 0.15:
+                    lum = x[bi].mean(0, keepdim=True)
+                    x[bi] = (0.35 * x[bi] + 0.65 * lum) * gray + bias
+                if rng.random() < 0.2:
+                    # Random erasing / cutout: light regularizer for tiny detectors.
+                    eh = int(rng.integers(10, 34)); ew = int(rng.integers(10, 34))
+                    ey = int(rng.integers(0, INPUT_SIZE - eh)); ex = int(rng.integers(0, INPUT_SIZE - ew))
+                    x[bi, :, ey:ey + eh, ex:ex + ew] = float(rng.uniform(-0.2, 0.2))
+                boxes_used[bi] = bs
+        else:
+            for bi, idx in enumerate(idxs):
+                bs = list(boxes_list[idx])
+                if rng.random() < 0.5:
+                    x[bi] = torch.flip(x[bi], dims=[2])
+                    bs = [(c, 1.0 - x1, y0, 1.0 - x0, y1) for (c, x0, y0, x1, y1) in bs]
+                boxes_used.append(bs)
+                gain = float(rng.uniform(0.86, 1.16))
+                bias = float(rng.uniform(-0.07, 0.07))
+                contrast = float(rng.uniform(0.88, 1.14))
+                mean = x[bi].mean()
+                x[bi] = ((x[bi] - mean) * contrast + mean) * gain + bias
         x = torch.clamp(x, -1.2, 1.2)
     else:
         boxes_used = [list(boxes_list[idx]) for idx in idxs]

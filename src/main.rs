@@ -422,7 +422,7 @@ fn run_bench(video: Option<&std::path::Path>) {
 
     println!("{{");
     println!("  \"benchmark\": \"askme-detector-v1\",");
-    println!("  \"model\": \"AskMe-TinyDet-v3-FCOS\",");
+    println!("  \"model\": \"AskMe-TinyDet-v4-FCOS\",");
     println!("  \"input_size\": 160,");
     println!("  \"classes\": 20,");
     println!("  \"cpu\": \"{}\",", json_escape(&cpu_model()));
