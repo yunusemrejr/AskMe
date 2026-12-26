@@ -12,19 +12,24 @@ use askme::index::store::{default_index_path, load_index, save_index};
 use askme::index::AskMeIndex;
 use askme::ingest::ingest_paths_parallel;
 use askme::ml::AskMeEncoder;
+use askme::objects::DetectedObject;
 use askme::ui::{run_gui, GuiOptions};
+use askme::ml::Modality;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cli_mode = false;
     let mut clear_index = false;
     let mut show_stats = false;
+    let mut show_objects = false;
     let mut index_path: Option<PathBuf> = None;
     let mut query: Option<String> = None;
     let mut select_row: Option<usize> = None;
     let mut width: Option<i32> = None;
     let mut height: Option<i32> = None;
     let mut start_muted = false;
+    let mut bench = false;
+    let mut bench_video: Option<PathBuf> = None;
     let mut paths: Vec<PathBuf> = Vec::new();
 
     let mut i = 0usize;
@@ -39,10 +44,24 @@ fn main() {
                 return;
             }
             "--cli" => cli_mode = true,
+            "--objects" => {
+                cli_mode = true;
+                show_objects = true;
+            }
             "--clear" => clear_index = true,
             "--stats" => {
                 cli_mode = true;
                 show_stats = true;
+            }
+            "--bench" => {
+                cli_mode = true;
+                bench = true;
+            }
+            "--bench-video" if i + 1 < args.len() => {
+                i += 1;
+                cli_mode = true;
+                bench = true;
+                bench_video = Some(PathBuf::from(&args[i]));
             }
             "--muted" => start_muted = true,
             "--index" if i + 1 < args.len() => {
@@ -79,8 +98,10 @@ fn main() {
         i += 1;
     }
 
-    if cli_mode {
-        run_cli(index_path, clear_index, show_stats, paths, query);
+    if bench {
+        run_bench(bench_video.as_deref());
+    } else if cli_mode {
+        run_cli(index_path, clear_index, show_stats, show_objects, paths, query);
     } else {
         if clear_index {
             let p = index_path.clone().unwrap_or_else(default_index_path);
@@ -102,6 +123,7 @@ fn run_cli(
     index_path_opt: Option<PathBuf>,
     clear_index: bool,
     show_stats: bool,
+    show_objects: bool,
     paths: Vec<PathBuf>,
     query: Option<String>,
 ) {
@@ -141,11 +163,15 @@ fn run_cli(
 
     if show_stats {
         let (nf, nc) = index.counts();
+        let n_obj: usize = index.chunks.iter().map(|c| c.objects.len()).sum();
+        let n_tr: usize = index.files.iter().map(|f| f.tracks.len()).sum();
         println!(
-            "Index: {} | {} files | {} chunks | {:.1} KB quantized vectors",
+            "Index: {} | {} files | {} chunks | {} object detections | {} tracks | {:.1} KB quantized vectors",
             index_path.display(),
             nf,
             nc,
+            n_obj,
+            n_tr,
             index.vector_bytes() as f64 / 1024.0
         );
     }
@@ -166,6 +192,32 @@ fn run_cli(
                 r.best_hit.reasons.join(", ")
             );
             println!("     {}", r.best_hit.span.snippet);
+            if show_objects {
+                for o in &r.best_hit.objects {
+                    println!(
+                        "     obj: {} {:.0}% bbox=[{:.2},{:.2},{:.2},{:.2}] color={} track=#{}",
+                        askme::ml::detect::class_name(o.class_id),
+                        o.score * 100.0,
+                        o.bbox[0],
+                        o.bbox[1],
+                        o.bbox[2],
+                        o.bbox[3],
+                        askme::objects::color_name(o.color),
+                        o.track_id
+                    );
+                }
+                for tr in &r.tracks {
+                    println!(
+                        "     track #{}: {} {:.2}s–{:.2}s hits={} max={:.0}%",
+                        tr.track_id,
+                        askme::ml::detect::class_name(tr.class_id),
+                        tr.first_sec,
+                        tr.last_sec,
+                        tr.hits,
+                        tr.max_score * 100.0
+                    );
+                }
+            }
         }
     }
 }
@@ -180,6 +232,9 @@ fn print_help() {
            -q, --query <TEXT>   Search query (pre-fills GUI or runs in CLI)\n  \
            --index <PATH>       Custom index file path (default ~/.local/share/askme/index.akm)\n  \
            --stats              Print index counts and vector footprint\n  \
+           --objects            CLI query output includes tracked objects and timeline spans\n  \
+           --bench              Emit JSON benchmark (weights/binary size, detector latency, index growth)\n  \
+           --bench-video <MP4>  Benchmark JSON plus ingestion stats for a video\n  \
            --clear              Clear the index before indexing\n  \
            --size <WxH>         Initial GUI window size (e.g. 1200x760)\n  \
            --select <N>         Auto-select Nth result row on startup\n  \
@@ -188,4 +243,212 @@ fn print_help() {
            -h, --help           Show this help",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn cpu_model() -> String {
+    if let Ok(txt) = std::fs::read_to_string("/proc/cpuinfo") {
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("model name") {
+                if let Some(v) = rest.split(':').nth(1) {
+                    return v.trim().to_string();
+                }
+            }
+        }
+    }
+    "unknown".to_string()
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn bench_index_growth() -> (usize, usize, f64) {
+    // 30 one-second video chunks; dense fixture = 16 tracked object detections per chunk.
+    let build = |dense: bool| -> askme::index::AskMeIndex {
+        let mut idx = askme::index::AskMeIndex::new();
+        let mut chunks = Vec::new();
+        for ci in 0..30usize {
+            let mut objects = Vec::new();
+            if dense {
+                for k in 0..16usize {
+                    objects.push(DetectedObject {
+                        class_id: (k % 20) as u8,
+                        score: 0.5 + (k as f32) * 0.03,
+                        bbox: [
+                            0.05 + (k % 4) as f32 * 0.22,
+                            0.05 + (k / 4) as f32 * 0.22,
+                            0.22 + (k % 4) as f32 * 0.22,
+                            0.22 + (k / 4) as f32 * 0.22,
+                        ],
+                        track_id: k as u16 + 1,
+                        color: (k % 11) as u8,
+                        position: (k % 9) as u8,
+                    });
+                }
+            }
+            chunks.push(askme::ingest::IngestedChunk {
+                location: askme::ingest::format_timestamp(ci as f32),
+                text: format!(
+                    "Scene cues @ {}: urban outdoor activity · Objects: person 90% [person red left]",
+                    askme::ingest::format_timestamp(ci as f32)
+                ),
+                start_sec: ci as f32,
+                end_sec: ci as f32 + 1.0,
+                salient_box: [0.1, 0.1, 0.6, 0.8],
+                objects,
+                embedding: askme::ml::tensor::Int8Vec {
+                    data: [(ci % 63) as i8; askme::ml::tensor::EMBED_DIM],
+                    scale: 0.02,
+                },
+            });
+        }
+        let mut tracks = Vec::new();
+        if dense {
+            for k in 0..16u16 {
+                tracks.push(askme::objects::TrackSummary {
+                    track_id: k + 1,
+                    class_id: (k % 20) as u8,
+                    first_sec: 0.0,
+                    last_sec: 29.0,
+                    hits: 30,
+                    max_score: 0.95,
+                });
+            }
+        }
+        idx.upsert_files(vec![askme::ingest::IngestedFile {
+            display_name: "bench.mp4".to_string(),
+            source_path: "/tmp/bench.mp4".to_string(),
+            archive_member: None,
+            modality: Modality::Video,
+            file_size: 1024,
+            mtime: 1,
+            content_hash: 42,
+            duration_sec: 30.0,
+            waveform: vec![0u8; 160],
+            chunks,
+            tracks,
+        }]);
+        idx
+    };
+    let dir = std::env::temp_dir().join(format!("askme_bench_idx_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let base_path = dir.join("base.akm");
+    let dense_path = dir.join("dense.akm");
+    let base_idx = build(false);
+    let dense_idx = build(true);
+    let _ = save_index(&base_idx, &base_path);
+    let _ = save_index(&dense_idx, &dense_path);
+    let base_bytes = std::fs::metadata(&base_path).map(|m| m.len() as usize).unwrap_or(0);
+    let dense_bytes = std::fs::metadata(&dense_path).map(|m| m.len() as usize).unwrap_or(0);
+    let ratio = if base_bytes > 0 { dense_bytes as f64 / base_bytes as f64 } else { 0.0 };
+    let _ = std::fs::remove_dir_all(&dir);
+    (base_bytes, dense_bytes, ratio)
+}
+
+fn run_bench(video: Option<&std::path::Path>) {
+    let encoder = AskMeEncoder::new();
+    let mut data = vec![0u8; 160 * 160 * 3];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = ((i * 37 + 11) % 251) as u8;
+    }
+    let img = askme::ml::vision_net::RgbImage { width: 160, height: 160, data };
+    // Warm up weights/caches.
+    let _ = encoder.detect_objects(&img);
+
+    let mut single = Vec::with_capacity(30);
+    for _ in 0..30 {
+        let t0 = Instant::now();
+        let _ = encoder.detect_objects(&img);
+        single.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    single.sort_by(|a, b| a.total_cmp(b));
+
+    // 4 concurrent inference threads (simulates parallel ingestion).
+    let four_times: Vec<f64> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let enc = &encoder;
+                let im = &img;
+                scope.spawn(move || {
+                    let mut v = Vec::with_capacity(12);
+                    for _ in 0..12 {
+                        let t0 = Instant::now();
+                        let _ = enc.detect_objects(im);
+                        v.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    v
+                })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for h in handles {
+            if let Ok(mut v) = h.join() {
+                all.append(&mut v);
+            }
+        }
+        all
+    });
+    let mut four_sorted = four_times;
+    four_sorted.sort_by(|a, b| a.total_cmp(b));
+
+    let exe_bytes = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let (base_bytes, dense_bytes, growth) = bench_index_growth();
+    let weights_bytes = askme::ml::detect::Detector::weights_bytes();
+
+    println!("{{");
+    println!("  \"benchmark\": \"askme-detector-v1\",");
+    println!("  \"model\": \"AskMe-TinyDet-v3-FCOS\",");
+    println!("  \"input_size\": 160,");
+    println!("  \"classes\": 20,");
+    println!("  \"cpu\": \"{}\",", json_escape(&cpu_model()));
+    println!("  \"weights_bytes\": {weights_bytes},");
+    println!("  \"binary_bytes\": {exe_bytes},");
+    println!("  \"single_thread\": {{\"p50_ms\": {:.3}, \"p95_ms\": {:.3}}},", percentile(&single, 0.5), percentile(&single, 0.95));
+    println!("  \"four_thread\": {{\"p50_ms\": {:.3}, \"p95_ms\": {:.3}, \"samples\": {}}},",
+        percentile(&four_sorted, 0.5), percentile(&four_sorted, 0.95), four_sorted.len());
+    println!("  \"index_growth\": {{\"base_bytes\": {base_bytes}, \"dense_bytes\": {dense_bytes}, \"ratio\": {growth:.4}, \"objects_per_chunk\": 16}},");
+    if let Some(path) = video {
+        let t0 = Instant::now();
+        let files = askme::ingest::ingest_single_path(path, &encoder);
+        let ingest_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut frames = 0usize;
+        let mut objects = 0usize;
+        let mut tracks = 0usize;
+        let mut duration = 0.0f32;
+        for f in &files {
+            frames += f.chunks.len();
+            objects += f.chunks.iter().map(|c| c.objects.len()).sum::<usize>();
+            tracks += f.tracks.len();
+            duration = duration.max(f.duration_sec);
+        }
+        println!("  \"video\": {{\"path\": \"{}\", \"files\": {}, \"duration_sec\": {:.2}, \"keyframe_chunks\": {frames}, \"object_detections\": {objects}, \"tracks\": {tracks}, \"ingest_ms\": {:.1}}},",
+            json_escape(&path.to_string_lossy()), files.len(), duration, ingest_ms);
+    }
+    println!("  \"note\": \"latency is int8 AMW1 inference on CPU; four_thread measures 4 concurrent workers\"");
+    println!("}}");
 }

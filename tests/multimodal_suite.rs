@@ -611,6 +611,7 @@ fn multimodal_bird_at_night_and_angry_full_benchmark() {
 
     // 1c. Dark angry-bird image (IMG_001.png) MUST rank #1 among ALL 4 images!
     let img_results = index.search("bird at night and angry", &encoder, Some(Modality::Image), 10);
+    println!("image-only results: {:?}", img_results.iter().map(|r| (&r.display_name, r.score, &r.best_hit.reasons)).collect::<Vec<_>>());
     assert_eq!(
         img_results[0].display_name, "IMG_001.png",
         "IMG_001.png (dark angry bird) must beat calm ocean/forest/architecture images! Got {:?}",

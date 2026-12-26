@@ -42,8 +42,8 @@ use crate::media::{BgraFrame, MediaPlayer};
 use crate::ml::{AskMeEncoder, Modality};
 use crate::ui::ffi::*;
 use crate::ui::pixel::{
-    draw_drop_stage, draw_mascot, draw_modality_glyph, draw_salient_reticle, draw_timeline_canvas,
-    MascotState,
+    draw_drop_stage, draw_mascot, draw_modality_glyph, draw_object_boxes, draw_salient_reticle,
+    draw_timeline_canvas, draw_track_stripes, MascotState,
 };
 use crate::ui::theme::{BG_GROUND, CYBERPUNK_CSS, INK_MUTED, NEON_CYAN};
 
@@ -830,7 +830,27 @@ impl AppState {
             hit.location,
             (hit.score * 100.0).round() as i32
         ));
-        let reason_c = cstr(&format!("Matched cues: {}", hit.reasons.join(" · ")));
+        let obj_chips: String = hit
+            .objects
+            .iter()
+            .take(6)
+            .map(|o| {
+                format!(
+                    "{} {:.0}% · {} · #{}",
+                    crate::ml::detect::class_name(o.class_id),
+                    o.score * 100.0,
+                    crate::objects::color_name(o.color),
+                    o.track_id
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("  |  ");
+        let reason_text = if obj_chips.is_empty() {
+            format!("Matched cues: {}", hit.reasons.join(" · "))
+        } else {
+            format!("Matched cues: {}  ||  Objects: {}", hit.reasons.join(" · "), obj_chips)
+        };
+        let reason_c = cstr(&reason_text);
 
         unsafe {
             gtk_label_set_text(self.inspector_title as *mut GtkLabel, title_c.as_ptr());
@@ -1137,6 +1157,13 @@ extern "C" fn on_draw_visual(w: *mut GtkWidget, cr: *mut cairo_t, data: gpointer
             // Draw neural salient reticle on images (and paused video match frames)
             if !st.player.is_video || !st.player.playing {
                 draw_salient_reticle(cr, rect, st.salient_box);
+                if let Some(res) = st.current_selected_result() {
+                    if let Some(hit) = res.hits.get(st.selected_hit_idx) {
+                        if !hit.objects.is_empty() {
+                            draw_object_boxes(cr, rect, &hit.objects);
+                        }
+                    }
+                }
             }
         } else {
             cairo_set_source_rgba(cr, INK_MUTED.0, INK_MUTED.1, INK_MUTED.2, 0.85);
@@ -1177,6 +1204,16 @@ extern "C" fn on_draw_timeline(w: *mut GtkWidget, cr: *mut cairo_t, data: gpoint
                 false,
                 st.tick,
             );
+            if !res.tracks.is_empty() {
+                draw_track_stripes(
+                    cr,
+                    aw,
+                    ah,
+                    &res.tracks,
+                    st.player.duration_sec.max(res.duration_sec),
+                    match_sec,
+                );
+            }
         }
     }
     FALSE
@@ -1213,6 +1250,16 @@ extern "C" fn on_draw_audio_hero(w: *mut GtkWidget, cr: *mut cairo_t, data: gpoi
                 true,
                 st.tick,
             );
+            if !res.tracks.is_empty() {
+                draw_track_stripes(
+                    cr,
+                    aw,
+                    ah,
+                    &res.tracks,
+                    st.player.duration_sec.max(res.duration_sec),
+                    match_sec,
+                );
+            }
         }
     }
     FALSE

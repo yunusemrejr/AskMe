@@ -1,6 +1,6 @@
 [package]
 name = "askme"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["Yunus Emre Vurgun"]
 description = "Compact edge-optimized multimodal local semantic search desktop app with 100% custom pure-Rust neural networks."
@@ -21,7 +21,7 @@ name = "askme"
 path = "src/main.rs"
 
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"

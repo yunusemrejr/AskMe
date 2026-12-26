@@ -16,6 +16,7 @@ use crate::ml::tensor::{
 };
 use crate::ml::text_net::{localize_text_match, QueryEncoding, TextSpanMatch};
 use crate::ml::{AskMeEncoder, Modality};
+use crate::objects::{color_name, DetectedObject, TrackSummary};
 
 /// Stored metadata for one indexed source file or archive member.
 #[derive(Clone, Debug)]
@@ -30,6 +31,8 @@ pub struct FileEntry {
     pub content_hash: u64,
     pub duration_sec: f32,
     pub waveform: Vec<u8>,
+    /// File-level tracked object summaries (video only).
+    pub tracks: Vec<TrackSummary>,
 }
 
 /// Stored searchable section / frame / audio window inside [`AskMeIndex`].
@@ -43,6 +46,8 @@ pub struct IndexedChunk {
     pub start_sec: f32,
     pub end_sec: f32,
     pub salient_box: [f32; 4],
+    /// Tracked object detections (video keyframes / images).
+    pub objects: Vec<DetectedObject>,
     pub embedding: Int8Vec,
     /// Compact deduplicated stems present in this chunk (for fast BM25+ & PPMI).
     pub stems: Vec<String>,
@@ -59,6 +64,7 @@ pub struct SectionHit {
     pub start_sec: f32,
     pub end_sec: f32,
     pub salient_box: [f32; 4],
+    pub objects: Vec<DetectedObject>,
     pub full_text: String,
     pub span: TextSpanMatch,
     pub reasons: Vec<String>,
@@ -75,6 +81,7 @@ pub struct FileSearchResult {
     pub modality: Modality,
     pub duration_sec: f32,
     pub waveform: Vec<u8>,
+    pub tracks: Vec<TrackSummary>,
     /// Normalized display score in `0.0..=1.0`.
     pub score: f32,
     /// Best matched section/timestamp (opened immediately on click!).
@@ -179,6 +186,7 @@ impl AskMeIndex {
                 content_hash: file.content_hash,
                 duration_sec: file.duration_sec,
                 waveform: file.waveform,
+                tracks: file.tracks,
             });
 
             for ch in file.chunks {
@@ -224,6 +232,7 @@ impl AskMeIndex {
             start_sec: ch.start_sec,
             end_sec: ch.end_sec,
             salient_box: ch.salient_box,
+            objects: ch.objects,
             embedding: ch.embedding,
             stems,
             clusters,
@@ -416,6 +425,7 @@ impl AskMeIndex {
                 modality: file.modality,
                 duration_sec: file.duration_sec,
                 waveform: file.waveform.clone(),
+                tracks: file.tracks.clone(),
                 score: file_score,
                 best_hit,
                 hits,
@@ -472,6 +482,7 @@ impl AskMeIndex {
                 start_sec: first_ch.start_sec,
                 end_sec: first_ch.end_sec,
                 salient_box: first_ch.salient_box,
+                objects: first_ch.objects.clone(),
                 full_text: first_ch.text.clone(),
                 span: TextSpanMatch {
                     passage_start: 0,
@@ -489,6 +500,7 @@ impl AskMeIndex {
                 modality: file.modality,
                 duration_sec: file.duration_sec,
                 waveform: file.waveform.clone(),
+                tracks: file.tracks.clone(),
                 score: 1.0,
                 best_hit: hit.clone(),
                 hits: vec![hit],
@@ -541,6 +553,22 @@ impl AskMeIndex {
             Some(ch.text.to_ascii_lowercase())
         } else {
             None
+        };
+        let obj_facets: Vec<&QueryFacet> = q
+            .facets
+            .iter()
+            .filter(|f| !f.negated && is_object_facet(f))
+            .collect();
+        let has_obj_query = q.facets.iter().any(is_object_facet);
+        let positive_class_facets: Vec<&QueryFacet> = q
+            .facets
+            .iter()
+            .filter(|f| !f.negated && is_class_facet(f))
+            .collect();
+        let bound_score = if ch.modality.is_textual() {
+            0.0
+        } else {
+            bound_object_score(ch, &obj_facets)
         };
 
         for facet in &q.facets {
@@ -616,9 +644,34 @@ impl AskMeIndex {
                 } else {
                     0.0
                 };
+                let obj_f = if is_object_facet(facet) {
+                    object_facet_score(ch, facet)
+                } else {
+                    0.0
+                };
 
                 if facet.negated {
-                    if perc > 0.45 {
+                    if is_object_facet(facet) {
+                        // Bind negation to the queried class when present: "car without red"
+                        // penalizes a red car, not a red bottle next to a blue car.
+                        let negated_obj_hit = ch.objects.iter().any(|o| {
+                            let this_ok =
+                                object_facet_satisfied(o, facet).unwrap_or(false);
+                            if !this_ok {
+                                return false;
+                            }
+                            if positive_class_facets.is_empty() {
+                                true
+                            } else {
+                                positive_class_facets.iter().any(|cf| {
+                                    object_facet_satisfied(o, cf).unwrap_or(false)
+                                })
+                            }
+                        });
+                        if negated_obj_hit {
+                            negation_penalty += 0.35 * facet.weight;
+                        }
+                    } else if perc > 0.45 {
                         negation_penalty += 0.35 * obs * facet.weight;
                     }
                     continue;
@@ -626,7 +679,21 @@ impl AskMeIndex {
 
                 // If the query contains purely non-perceptual code/text terms (e.g. "calculate_tax"),
                 // media chunks without metadata matches naturally score very low.
-                let f_score = (perc + meta_lex * (1.0 - perc * 0.65)).clamp(0.0, 1.0);
+                let f_score = if is_object_facet(facet) {
+                    // Ground truth comes from the detector + tracked attributes, but
+                    // perceptual/caption evidence remains a fallback when the detector
+                    // did not observe the queried attribute (e.g. silhouettes/art).
+                    let fallback = (perc * 0.45 + meta_lex * 0.35).clamp(0.0, 1.0);
+                    if ch.objects.is_empty() {
+                        fallback
+                    } else if obj_f > 0.0 {
+                        obj_f.max(fallback * 0.75)
+                    } else {
+                        fallback * 0.85
+                    }
+                } else {
+                    (perc + meta_lex * (1.0 - perc * 0.65)).clamp(0.0, 1.0)
+                };
                 let eff_w = facet.weight * if facet.has_perceptual { obs.max(0.08) } else { 0.85 };
                 weighted_sum += eff_w * f_score;
                 weight_total += eff_w;
@@ -664,12 +731,21 @@ impl AskMeIndex {
                 + cos_full.max(0.0) * 0.15)
                 .clamp(0.0, 1.0);
             // Slight reward when a video/image observes MORE of the query's facets strongly
-            let coverage_scale = if q.facets.iter().any(|f| f.has_perceptual) {
+            let coverage_scale = if q.facets.iter().any(|f| f.has_perceptual)
+                || (has_obj_query && !ch.objects.is_empty())
+            {
                 1.0
             } else {
                 0.35 // pure text/code query shouldn't rank unrelated media above text
             };
-            (0.62 * soft_and + 0.38 * neural_cross) * coverage_scale
+            // Bound-object multiplier: all object facets must hold for the SAME
+            // object (e.g. red + car + left), not merely across different detections.
+            let bound_mult = if has_obj_query && !obj_facets.is_empty() && !ch.objects.is_empty() {
+                0.45 + 0.55 * bound_score
+            } else {
+                1.0
+            };
+            (0.62 * soft_and + 0.38 * neural_cross) * coverage_scale * bound_mult
         };
 
         (combined - negation_penalty).clamp(0.0, 1.0)
@@ -847,6 +923,119 @@ fn coalesce_distinct_hits(
     out
 }
 
+/// Returns true when a query facet names a detected-object attribute bucket
+/// (class label, dominant color, or coarse frame position).
+fn is_object_facet(f: &QueryFacet) -> bool {
+    is_color_facet(&f.stem) || position_facet(&f.stem).is_some() || is_class_facet(f)
+}
+
+fn is_color_facet(stem: &str) -> bool {
+    matches!(
+        stem,
+        "red" | "orange" | "yellow" | "green" | "blue" | "purple" | "pink" | "white"
+            | "black" | "gray" | "grey" | "brown"
+    )
+}
+
+fn position_facet(stem: &str) -> Option<(u8, u8)> {
+    // Returns (axis, bucket): axis 0 = horizontal, 1 = vertical.
+    match stem {
+        "left" => Some((0, 0)),
+        "right" => Some((0, 2)),
+        "center" | "centre" | "middle" => Some((0, 1)),
+        "top" | "upper" => Some((1, 0)),
+        "bottom" | "lower" => Some((1, 2)),
+        _ => None,
+    }
+}
+
+fn is_class_facet(f: &QueryFacet) -> bool {
+    let name = crate::ml::detect::class_name(0);
+    let _ = name;
+    crate::ml::detect::DETECT_CLASS_NAMES.iter().any(|n| {
+        *n == f.stem
+            || n.split_whitespace().any(|t| stem(t) == f.stem)
+            || tokenize(n).iter().any(|t| stem(t) == f.stem)
+            || n.contains(&f.term)
+    })
+}
+
+fn class_facet_matches(obj: &DetectedObject, f: &QueryFacet) -> bool {
+    let name = crate::ml::detect::class_name(obj.class_id);
+    name == f.stem
+        || name.contains(&f.term)
+        || name
+            .split_whitespace()
+            .any(|t| stem(t) == f.stem || t == f.term)
+}
+
+fn object_facet_satisfied(obj: &DetectedObject, f: &QueryFacet) -> Option<bool> {
+    if is_color_facet(&f.stem) {
+        let cn = color_name(obj.color);
+        let want = if f.stem == "grey" { "gray" } else { f.stem.as_str() };
+        return Some(obj.color != 255 && cn == want);
+    }
+    if let Some((axis, bucket)) = position_facet(&f.stem) {
+        let cx = (obj.bbox[0] + obj.bbox[2]) * 0.5;
+        let cy = (obj.bbox[1] + obj.bbox[3]) * 0.5;
+        let pos = if axis == 0 {
+            crate::objects::horizontal_position([cx, 0.0, cx, 0.0])
+        } else {
+            crate::objects::vertical_position([0.0, cy, 0.0, cy])
+        };
+        return Some(pos == bucket);
+    }
+    if is_class_facet(f) {
+        return Some(class_facet_matches(obj, f));
+    }
+    None
+}
+
+fn object_facet_score(ch: &IndexedChunk, f: &QueryFacet) -> f32 {
+    let mut best = 0.0f32;
+    for o in &ch.objects {
+        if let Some(ok) = object_facet_satisfied(o, f) {
+            if ok {
+                best = best.max(1.0);
+            }
+        }
+    }
+    best
+}
+
+/// Fraction of positive object-attrs satisfied by the single best bound object.
+fn bound_object_score(ch: &IndexedChunk, obj_facets: &[&QueryFacet]) -> f32 {
+    if obj_facets.is_empty() || ch.objects.is_empty() {
+        return 0.0;
+    }
+    let mut best = 0.0f32;
+    let mut any_attr_match = false;
+    for o in &ch.objects {
+        let mut sum = 0.0f32;
+        let mut log_sum = 0.0f32;
+        for f in obj_facets {
+            let sat = object_facet_satisfied(o, f).unwrap_or(true);
+            if sat {
+                any_attr_match = true;
+            }
+            let s = if sat { 1.0 } else { 0.05 };
+            sum += s;
+            log_sum += s.ln();
+        }
+        let n = obj_facets.len() as f32;
+        let mean = sum / n;
+        let geom = (log_sum / n).exp();
+        best = best.max(0.4 * mean + 0.6 * geom);
+    }
+    if any_attr_match {
+        best
+    } else {
+        // Detector observed other objects but none carry any queried attribute;
+        // leave the perceptual/lexical fallback unpenalized.
+        1.0
+    }
+}
+
 fn build_section_hit(ch: &IndexedChunk, score: f32, q: &QueryEncoding) -> SectionHit {
     let ch_p = ch.embedding.perceptual();
     let mut reasons = explain_perceptual_match(&q.perceptual, &ch_p, 4);
@@ -892,6 +1081,7 @@ fn build_section_hit(ch: &IndexedChunk, score: f32, q: &QueryEncoding) -> Sectio
         start_sec: ch.start_sec,
         end_sec: ch.end_sec,
         salient_box: ch.salient_box,
+        objects: ch.objects.clone(),
         full_text: ch.text.clone(),
         span,
         reasons,

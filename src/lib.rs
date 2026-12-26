@@ -30,4 +30,5 @@ pub mod index;
 pub mod ingest;
 pub mod media;
 pub mod ml;
+pub mod objects;
 pub mod ui;

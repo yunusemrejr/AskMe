@@ -16,6 +16,7 @@
 
 use crate::ingest::format_timestamp;
 use crate::ml::Modality;
+use crate::objects::{DetectedObject, TrackSummary, color_name};
 use crate::ui::ffi::{
     cairo_fill, cairo_line_to, cairo_measure_text, cairo_move_to, cairo_rectangle,
     cairo_set_line_width, cairo_set_source_rgba, cairo_stroke, cairo_t, cairo_text,
@@ -581,4 +582,89 @@ pub fn draw_salient_reticle(
     // BR
     fill_px(cr, rx + rw - cl, ry + rh - 2.0, cl, 2.0);
     fill_px(cr, rx + rw - 2.0, ry + rh - cl, 2.0, cl);
+}
+
+
+fn class_color(class_id: u8) -> (f64, f64, f64) {
+    match class_id % 6 {
+        0 => NEON_CYAN,
+        1 => NEON_MAGENTA,
+        2 => NEON_AMBER,
+        3 => (0.36, 0.95, 0.55),
+        4 => (0.56, 0.64, 1.0),
+        _ => (1.0, 0.52, 0.36),
+    }
+}
+
+/// Draws detected object bounding boxes with compact class/confidence/color/track
+/// chips directly on the displayed image or paused video frame.
+pub fn draw_object_boxes(
+    cr: *mut cairo_t,
+    img_rect: (f64, f64, f64, f64),
+    objects: &[DetectedObject],
+) {
+    let (dx, dy, dw, dh) = img_rect;
+    if dw < 24.0 || dh < 24.0 {
+        return;
+    }
+    for obj in objects.iter().take(24) {
+        let x = dx + (obj.bbox[0] as f64).clamp(0.0, 1.0) * dw;
+        let y = dy + (obj.bbox[1] as f64).clamp(0.0, 1.0) * dh;
+        let w = ((obj.bbox[2] - obj.bbox[0]) as f64).clamp(0.02, 1.0) * dw;
+        let h = ((obj.bbox[3] - obj.bbox[1]) as f64).clamp(0.02, 1.0) * dh;
+        let col = class_color(obj.class_id);
+        set_rgb(cr, col, 0.95);
+        unsafe {
+            cairo_set_line_width(cr, 1.5);
+            cairo_rectangle(cr, x, y, w, h);
+            cairo_stroke(cr);
+        }
+        let label = format!(
+            "{} {:.0}% {} #{}",
+            crate::ml::detect::class_name(obj.class_id),
+            obj.score * 100.0,
+            color_name(obj.color),
+            obj.track_id
+        );
+        let tw = cairo_measure_text(cr, "JetBrains Mono", 9.0, true, &label);
+        let ly = (y - 11.0).max(dy).floor();
+        let lx = x.min(dx + dw - tw - 2.0).max(dx);
+        set_rgb(cr, (0.02, 0.03, 0.06), 0.82);
+        fill_px(cr, lx - 1.0, ly - 1.0, tw + 4.0, 11.0);
+        set_rgb(cr, col, 1.0);
+        cairo_text(cr, "JetBrains Mono", 9.0, true, lx + 1.0, ly + 8.0, &label);
+    }
+}
+
+/// Draws compact per-track temporal stripes along the bottom of a video
+/// timeline; each lane is a tracked object spanning `first_sec..last_sec`.
+pub fn draw_track_stripes(
+    cr: *mut cairo_t,
+    w: f64,
+    h: f64,
+    tracks: &[TrackSummary],
+    duration_sec: f32,
+    match_sec: f32,
+) {
+    if tracks.is_empty() || duration_sec <= 0.05 || w < 40.0 {
+        return;
+    }
+    let pad_x = 14.0f64;
+    let usable_w = (w - 2.0 * pad_x).max(10.0);
+    let lanes = tracks.len().min(4);
+    let base_y = (h - 3.0 - lanes as f64 * 3.0).max(2.0);
+    set_rgb(cr, (0.02, 0.03, 0.06), 0.72);
+    fill_px(cr, pad_x, base_y - 1.0, usable_w, lanes as f64 * 3.0 + 2.0);
+    for (i, tr) in tracks.iter().take(lanes).enumerate() {
+        let t0 = (tr.first_sec / duration_sec).clamp(0.0, 1.0) as f64;
+        let t1 = (tr.last_sec / duration_sec).clamp(0.0, 1.0) as f64;
+        let x0 = (pad_x + t0 * usable_w).floor();
+        let x1 = (pad_x + t1 * usable_w).ceil().max(x0 + 2.0);
+        set_rgb(cr, class_color(tr.class_id), 0.9);
+        fill_px(cr, x0, base_y + i as f64 * 3.0, x1 - x0, 2.0);
+    }
+    let mf = (match_sec / duration_sec).clamp(0.0, 1.0) as f64;
+    let mx = (pad_x + mf * usable_w).floor();
+    set_rgb(cr, NEON_CYAN, 0.95);
+    fill_px(cr, mx, base_y - 1.0, 1.0, lanes as f64 * 3.0 + 2.0);
 }

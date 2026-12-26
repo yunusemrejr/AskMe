@@ -52,3 +52,31 @@ Shrinking vector storage **4×** (260 bytes/chunk) while keeping >95% recall@10 
   - Visual+audio videos and text documents that satisfy all three facets receive a strong conjunction peak.
   - Audio-only recordings are judged heavily on audio-observable facets (`bird`, `angry`) without being unfairly zeroed out by purely visual facets (`night`).
 - **Temporal Peak Coalescing**: Adjacent matching timestamps within `2.5 s` are coalesced to surface the exact peak second (e.g., `00:44`) while preserving secondary distinct moments and exporting a 96-bin relevance heatmap for the GUI scrubber.
+
+
+## 7. Custom Detector (`AskMe-TinyDet v3`, AMW1 int8)
+
+**Architecture (trained from random initialization, ~114k parameters).**
+- Stem: 3×3 stride-2 conv (3→32) + BatchNorm + ReLU6.
+- Learned depthwise-separable CNN backbone: `s1(32→48,s2)`, `s2(48→64,s2)`, `s3(64→64,s1)`, `s3b(64→64,s1)`, `s4(64→96,s2)`, `s5(96→96,s1)`, `s6(96→128,s2)`, `s7(128→128,s1)`, each `DSBlock = depthwise conv → BN → ReLU6 → pointwise conv → BN`.
+- 3-level top-down FPN at 64 channels with nearest-neighbor 2× upsampling from stride 32 → 16 → 8.
+- Shared FCOS-style per-scale head (`dwise 64→64 → pw 64→64 → cls[20], box[4], ctr[1]`) on grids `20×20` (stride 8), `10×10` (stride 16), `5×5` (stride 32).
+
+**Targets & loss.** Each GT is assigned to one scale by `max(w,h)` in 160 px: `<=30` stride 8, `<=76` stride 16, else stride 32. Positive cells lie inside the box within `1.5·stride` of the box center; if none qualify the center cell is used. Each positive predicts `l,t,r,b = exp(raw)` in stride units, a one-hot class target, and centerness `sqrt((min(l,r)/max(l,r))·(min(t,b)/max(t,b)))`.
+Loss = focal classification (sum over all anchors, α=0.25, γ=2, normalized by positive count) + `2·GIoU + 0.5·L1` box loss + BCE centerness loss on positives. Optimizer AdamW, warmup + cosine LR, horizontal/vertical flip and photometric jitter augmentation, class-balanced image sampling.
+
+**Decode & NMS.** For cell `(gx,gy)` on grid `g`: `x0=(gx+0.5-l)/g`, etc., score `sqrt(sigmoid(cls)·sigmoid(ctr))`. Per-class NMS (`iou_thr=0.45`, threshold 0.25, top-16) preserves overlapping objects of different classes.
+
+**Quantization (AMW1).** BatchNorm is folded into each conv; per-output-channel int8 weights with float32 scale + bias:
+`q = round(w / scale)`, `scale = max|w| / 127`, `y = Σ q·x · (scale_w·scale_x) + bias`.
+Input is letterboxed with bilinear sampling and normalized `x = rgb/127.5 - 1` (pad `114/127.5 - 1`). The container stores tensor names/shapes and is embedded with `include_bytes!`; zero runtime crates, `#![deny(unsafe_code)]`.
+
+## 8. Video Keyframes, Tracking & Object Ranking
+
+- **Motion gate.** At 160×160, luma difference on a 20×20 grid is computed against the last kept keyframe and previous sample. A frame is kept when appearance changes (`>=0.015`, priority `>=0.18`), when moving and `>=0.5 s` since the last kept frame, or on a `2.0 s` static heartbeat. Optical flow between kept frames feeds the existing visual encoder; audio windows and subtitles stay timestamp-aligned.
+- **Tracker.** Detections are associated per class with a greedy best-first score based on IoU > 0.15 or normalized center distance < 1.0 against constant-velocity predicted boxes; unmatched detections spawn a new track. Tracks expire after 2.5 s or 6 missed updates. Each detection stores a color bucket (hue/saturation/value class) and 3×3 position bucket.
+- **Object-bound search.** Query facets that name detector classes, colors, or coarse positions are evaluated against detections. Each facet match checks the best object; a separate bound-object score requires the *same* object to satisfy all positive object facets (geometric/arithmetic conjunction), scaling media scores by `0.45 + 0.55·bound`. Negated object facets bind to the positive class facets when present (e.g. `car without red` penalizes a red car, not a red bottle beside a blue car).
+
+## 9. AKM2 Persistence
+
+`AKM2` extends `AKM1` with per-file track summaries (`track_id u16, class u8, t0/t1 f32, hits u16, max_score f32`) and per-chunk quantized detections (`class u8, conf u8, box 4×u16, track u16, color u8, position u8` = 14 bytes/detection) appended after existing chunk fields. File-level summaries carry `t0/t1`; boxes are quantized to 16-bit normalized coordinates and confidence to 8 bits. `load_index` detects `AKM1` and loads legacy indexes with empty objects/tracks; `save_index` always writes `AKM2`.

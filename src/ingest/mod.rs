@@ -26,7 +26,10 @@ use crate::ingest::documents::{
 use crate::ingest::media::{decode_audio, decode_image, extract_video};
 use crate::ml::audio_net::{compute_waveform_envelope, AUDIO_SR};
 use crate::ml::tensor::{fnv1a_64, Int8Vec};
-use crate::ml::vision_net::compute_frame_motion;
+use crate::objects::{
+    color_name, describe_objects, estimate_color, position_bucket, DetectedObject, ObjectTracker,
+    TrackSummary,
+};
 use crate::ml::{AskMeEncoder, Modality};
 
 /// Live atomic ingestion progress shared with the GUI thread.
@@ -52,6 +55,8 @@ pub struct IngestedChunk {
     pub end_sec: f32,
     /// Normalized salient foreground bounding box `[x0, y0, x1, y1]` (for Images & Video).
     pub salient_box: [f32; 4],
+    /// Tracked object detections for this video keyframe (empty for non-video).
+    pub objects: Vec<DetectedObject>,
     /// Quantized 256-D unified multimodal embedding.
     pub embedding: Int8Vec,
 }
@@ -79,6 +84,8 @@ pub struct IngestedFile {
     pub waveform: Vec<u8>,
     /// All indexed chunks belonging to this file.
     pub chunks: Vec<IngestedChunk>,
+    /// Tracked object summaries for video files (empty for other modalities).
+    pub tracks: Vec<TrackSummary>,
 }
 
 /// Expands dropped paths (files and recursive folders) into a flat list of concrete files.
@@ -316,17 +323,48 @@ fn ingest_bytes_or_disk(
     if is_image_ext(&lower) {
         let img = decode_image(bytes, disk_path).ok()?;
         let (emb, _, summary) = encoder.encode_image(&img);
+        let objects: Vec<DetectedObject> = encoder
+            .detect_objects(&img)
+            .into_iter()
+            .map(|d| DetectedObject {
+                class_id: d.class_id,
+                score: d.score,
+                bbox: d.bbox,
+                track_id: 0,
+                color: estimate_color(&img, d.bbox),
+                position: position_bucket(d.bbox),
+            })
+            .collect();
         let tags_str = if summary.tags.is_empty() {
             "visual image".to_string()
         } else {
             summary.tags.join(" · ")
         };
+        let obj_desc = describe_objects(&objects);
+        let chunk_text = if obj_desc.is_empty() {
+            format!("Visual cues: {tags_str}")
+        } else {
+            let tokens: String = objects
+                .iter()
+                .map(|o| {
+                    format!(
+                        "{} {} {}",
+                        crate::ml::detect::class_name(o.class_id),
+                        color_name(o.color),
+                        position_word(o.bbox)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("Visual cues: {tags_str} · Objects: {obj_desc} [{tokens}]")
+        };
         let chunk = IngestedChunk {
             location: format!("Image {}×{}", img.width, img.height),
-            text: format!("Visual cues: {tags_str}"),
+            text: chunk_text,
             start_sec: 0.0,
             end_sec: 0.0,
             salient_box: summary.salient_box,
+            objects,
             embedding: Int8Vec::quantize(&emb),
         };
         return Some(IngestedFile {
@@ -340,6 +378,7 @@ fn ingest_bytes_or_disk(
             duration_sec: 0.0,
             waveform: Vec::new(),
             chunks: vec![chunk],
+            tracks: Vec::new(),
         });
     }
 
@@ -404,6 +443,7 @@ fn ingest_bytes_or_disk(
             start_sec: 0.0,
             end_sec: 0.0,
             salient_box: [0.0; 4],
+            objects: Vec::new(),
             embedding: Int8Vec::quantize(&emb),
         });
     }
@@ -419,6 +459,7 @@ fn ingest_bytes_or_disk(
         duration_sec: 0.0,
         waveform: Vec::new(),
         chunks,
+        tracks: Vec::new(),
     })
 }
 
@@ -469,6 +510,7 @@ fn ingest_audio_file(
             start_sec,
             end_sec,
             salient_box: [0.0; 4],
+            objects: Vec::new(),
             embedding: Int8Vec::quantize(&emb),
         });
         if end_sample >= pcm.len() {
@@ -489,6 +531,7 @@ fn ingest_audio_file(
         duration_sec,
         waveform,
         chunks,
+        tracks: Vec::new(),
     })
 }
 
@@ -507,18 +550,24 @@ fn ingest_video_file(
         vec![0; 160]
     };
 
+    let mut tracker = ObjectTracker::new(2.5);
     let mut chunks = Vec::with_capacity(extracted.frames.len());
-    for (idx, (t, frame)) in extracted.frames.iter().enumerate() {
-        let motion = if idx > 0 {
-            compute_frame_motion(&extracted.frames[idx - 1].1, frame)
-        } else {
-            Default::default()
-        };
+    for (idx, vf) in extracted.frames.iter().enumerate() {
+        let t = vf.t;
+        let frame = &vf.image;
+        let motion = vf.motion;
+
+        // Object detection + lightweight tracking on the letterboxed keyframe.
+        let detections = encoder.detect_objects(frame);
+        let mut objects = tracker.update(t, &detections);
+        for o in objects.iter_mut() {
+            o.color = estimate_color(frame, o.bbox);
+        }
 
         // Synchronized 2.0-second audio window centered around frame timestamp `t`
         let audio_win = if !extracted.audio_pcm.is_empty() {
-            let center = (*t * (AUDIO_SR as f32)) as usize;
-            let half = AUDIO_SR as usize; // 1.0 s each side
+            let center = (t * (AUDIO_SR as f32)) as usize;
+            let half = AUDIO_SR as usize;
             let a0 = center.saturating_sub(half / 2);
             let a1 = (a0 + AUDIO_SR as usize * 2).min(extracted.audio_pcm.len());
             if a1.saturating_sub(a0) >= 1024 {
@@ -534,7 +583,7 @@ fn ingest_video_file(
         let sub_text: String = extracted
             .subtitles
             .iter()
-            .filter(|(s, e, _)| *t >= *s - 0.5 && *t <= *e + 0.5)
+            .filter(|(s, e, _)| t >= *s - 0.5 && t <= *e + 0.5)
             .map(|(_, _, txt)| txt.as_str())
             .collect::<Vec<_>>()
             .join(" ");
@@ -554,28 +603,50 @@ fn ingest_video_file(
                 }
             }
         }
+        let obj_desc = describe_objects(&objects);
+        let obj_tokens: String = objects
+            .iter()
+            .map(|o| {
+                format!(
+                    "{} {} {}",
+                    crate::ml::detect::class_name(o.class_id),
+                    color_name(o.color),
+                    position_word(o.bbox)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
         let desc = if !sub_text.is_empty() {
             format!("{} · \"{}\"", cues.join(" · "), sub_text)
         } else {
-            format!("Scene cues @ {}: {}", format_timestamp(*t), cues.join(" · "))
+            format!("Scene cues @ {}: {}", format_timestamp(t), cues.join(" · "))
+        };
+        let desc = if obj_desc.is_empty() {
+            desc
+        } else if obj_tokens.is_empty() {
+            format!("{desc} · Objects: {obj_desc}")
+        } else {
+            format!("{desc} · Objects: {obj_desc} [{obj_tokens}]")
         };
 
         let next_t = extracted
             .frames
             .get(idx + 1)
-            .map(|(nt, _)| *nt)
-            .unwrap_or((*t + 1.5).min(duration_sec.max(*t + 1.0)));
+            .map(|nf| nf.t)
+            .unwrap_or((t + 1.5).min(duration_sec.max(t + 1.0)));
 
         chunks.push(IngestedChunk {
-            location: format_timestamp(*t),
+            location: format_timestamp(t),
             text: desc,
-            start_sec: *t,
+            start_sec: t,
             end_sec: next_t,
             salient_box: vis_sum.salient_box,
+            objects,
             embedding: Int8Vec::quantize(&emb),
         });
     }
 
+    let tracks = tracker.summaries();
     let content_hash = fnv1a_64(display_name.as_bytes()) ^ file_size ^ mtime;
     Some(IngestedFile {
         display_name: display_name.to_string(),
@@ -588,7 +659,25 @@ fn ingest_video_file(
         duration_sec,
         waveform,
         chunks,
+        tracks,
     })
+}
+
+/// Coarse positional word for caption search text.
+fn position_word(bbox: [f32; 4]) -> &'static str {
+    let cx = (bbox[0] + bbox[2]) * 0.5;
+    let cy = (bbox[1] + bbox[3]) * 0.5;
+    if cx < 0.38 {
+        if cy < 0.38 { "top-left" } else if cy > 0.62 { "bottom-left" } else { "left" }
+    } else if cx > 0.62 {
+        if cy < 0.38 { "top-right" } else if cy > 0.62 { "bottom-right" } else { "right" }
+    } else if cy < 0.38 {
+        "top"
+    } else if cy > 0.62 {
+        "bottom"
+    } else {
+        "center"
+    }
 }
 
 /// Formats seconds into `MM:SS` (or `H:MM:SS` for media >= 1 hour).

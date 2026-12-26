@@ -7,12 +7,13 @@
 //!   MP3, OGG, FLAC, M4A, OPUS, MP4, MKV, WEBM, MOV, AVI at native C/AVX2
 //!   speed without bloating AskMe's binary size.
 
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::ingest::deflate::inflate_zlib;
 use crate::ml::audio_net::AUDIO_SR;
-use crate::ml::vision_net::RgbImage;
+use crate::ml::vision_net::{compute_frame_motion, MotionCue, RgbImage};
 
 /// Probed metadata of a video or audio file.
 #[derive(Clone, Debug, Default)]
@@ -24,16 +25,58 @@ pub struct MediaProbe {
     pub has_subtitles: bool,
 }
 
-/// Synchronized frames, audio track, and optional subtitles extracted from a video.
+/// A motion-gated video keyframe selected for detection and visual encoding.
+#[derive(Clone, Debug)]
+pub struct VideoFrame {
+    pub t: f32,
+    /// Letterboxed `160 x 160` RGB frame matching the detector input contract.
+    pub image: RgbImage,
+    /// Optical-flow cue relative to the previous kept keyframe.
+    pub motion: MotionCue,
+    /// Mean normalized luma change against the previous kept keyframe.
+    pub motion_diff: f32,
+}
+
+/// Synchronized keyframes, audio track, and optional subtitles extracted from a video.
 #[derive(Clone, Debug)]
 pub struct ExtractedVideo {
     pub probe: MediaProbe,
-    /// Sampled frames paired with their exact timestamp in seconds.
-    pub frames: Vec<(f32, RgbImage)>,
+    /// Motion-gated, letterboxed keyframes with exact timestamps in seconds.
+    pub frames: Vec<VideoFrame>,
     /// Mono 16 kHz PCM audio track (if present).
     pub audio_pcm: Vec<f32>,
     /// Time-aligned subtitle cues `(start_sec, end_sec, text)`.
     pub subtitles: Vec<(f32, f32, String)>,
+}
+
+/// Maximum number of keyframes retained in memory per video (~69 MB raw RGB).
+pub const MAX_KEYFRAMES: usize = 900;
+
+/// Letterboxed detector input size used for video streams.
+pub const VIDEO_FRAME_SIZE: usize = 160;
+
+/// Normalized luma difference between two letterboxed frames on a 20x20 grid.
+pub fn frame_luma_diff(a: &RgbImage, b: &RgbImage) -> f32 {
+    if a.width != b.width || a.height != b.height || a.width == 0 || a.height == 0 {
+        return 1.0;
+    }
+    const G: usize = 20;
+    let mut sum = 0.0f32;
+    for gy in 0..G {
+        let y = ((gy * a.height) / G).min(a.height - 1);
+        for gx in 0..G {
+            let x = ((gx * a.width) / G).min(a.width - 1);
+            let oa = (y * a.width + x) * 3;
+            let ob = (y * b.width + x) * 3;
+            if oa + 2 >= a.data.len() || ob + 2 >= b.data.len() {
+                continue;
+            }
+            let la = 0.299 * a.data[oa] as f32 + 0.587 * a.data[oa + 1] as f32 + 0.114 * a.data[oa + 2] as f32;
+            let lb = 0.299 * b.data[ob] as f32 + 0.587 * b.data[ob + 1] as f32 + 0.114 * b.data[ob + 2] as f32;
+            sum += (la - lb).abs();
+        }
+    }
+    (sum / (G * G) as f32) / 255.0
 }
 
 /// Decodes any image from memory or disk into an [`RgbImage`].
@@ -616,26 +659,37 @@ pub fn probe_media(path: &Path) -> MediaProbe {
     probe
 }
 
-/// Extracts sampled video frames, synchronized mono 16 kHz audio, and optional
-/// embedded subtitles from a video file at edge-optimized resolution (`96 × 64`).
+/// Extracts motion-gated letterboxed keyframes, synchronized mono 16 kHz audio,
+/// and optional embedded subtitles from a video file.
+///
+/// Frames are streamed from `ffmpeg` one at a time (never buffering the full
+/// raw video), sampled at an adaptive motion rate and passed through a
+/// motion/appearance gate:
+/// - `<= 120 s`: 4 fps sampling; `<= 300 s`: 2 fps; `<= 900 s`: 1 fps; longer: 0.5 fps.
+/// - A frame is kept on large appearance change, at most every 0.5 s while the
+///   scene is moving, and at a 2 s heartbeat for static shots (no redundant
+///   detections on frozen video).
+/// - At most [`MAX_KEYFRAMES`] frames are retained and encoded at `160 x 160`
+///   with aspect-preserving letterbox padding (color `0x727272`), exactly
+///   matching the detector's training preprocessing.
 pub fn extract_video(path: &Path) -> Result<ExtractedVideo, String> {
     let mut probe = probe_media(path);
-    // Adaptive sampling rate keeps ingestion blazingly fast even for long videos:
-    // <= 120s: 1.0 fps (exact 1-second timestamp granularity!)
-    // <= 600s: 0.5 fps
-    // > 600s:  0.25 fps (capped at 1800s)
-    let fps: f32 = if probe.duration_sec <= 125.0 {
+    let fps: f32 = if probe.duration_sec <= 120.0 {
+        4.0
+    } else if probe.duration_sec <= 300.0 {
+        2.0
+    } else if probe.duration_sec <= 900.0 {
         1.0
-    } else if probe.duration_sec <= 600.0 {
-        0.5
     } else {
-        0.25
+        0.5
     };
-    let fw = 96usize;
-    let fh = 64usize;
-    let vf = format!("fps={fps},scale={fw}:{fh}");
+    let fw = VIDEO_FRAME_SIZE;
+    let fh = VIDEO_FRAME_SIZE;
+    let vf = format!(
+        "fps={fps},scale=w={fw}:h={fh}:force_original_aspect_ratio=decrease,pad=w={fw}:h={fh}:x=(ow-iw)/2:y=(oh-ih)/2:color=0x727272,setsar=1"
+    );
 
-    let v_out = Command::new("ffmpeg")
+    let mut child = Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)
         .args([
@@ -649,29 +703,85 @@ pub fn extract_video(path: &Path) -> Result<ExtractedVideo, String> {
             "rgb24",
             "pipe:1",
         ])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|e| format!("ffmpeg video frame extraction failed: {e}"))?;
 
     let frame_bytes = fw * fh * 3;
-    let mut frames = Vec::new();
-    if v_out.status.success() && v_out.stdout.len() >= frame_bytes {
-        for (idx, chunk) in v_out.stdout.chunks_exact(frame_bytes).enumerate() {
+    let mut frames: Vec<VideoFrame> = Vec::new();
+    let mut buf = vec![0u8; frame_bytes];
+    let mut last_kept: Option<RgbImage> = None;
+    let mut prev_frame: Option<RgbImage> = None;
+    let mut last_kept_t = 0.0f32;
+    let mut idx = 0usize;
+    const MOVE_DIFF: f32 = 0.004;
+    const KEEP_DIFF: f32 = 0.015;
+    const PRIORITY_DIFF: f32 = 0.18;
+
+    let decoded_count = if let Some(mut stdout) = child.stdout.take() {
+        loop {
+            match stdout.read_exact(&mut buf) {
+                Ok(()) => {}
+                Err(_) => break,
+            }
             let t = (idx as f32) / fps;
-            frames.push((
-                t,
-                RgbImage {
-                    width: fw,
-                    height: fh,
-                    data: chunk.to_vec(),
-                },
-            ));
+            idx += 1;
+            let img = RgbImage {
+                width: fw,
+                height: fh,
+                data: buf.clone(),
+            };
+            let keep;
+            let motion_diff;
+            if let Some(ref kept) = last_kept {
+                motion_diff = frame_luma_diff(kept, &img);
+                let prev_diff = prev_frame
+                    .as_ref()
+                    .map(|p| frame_luma_diff(p, &img))
+                    .unwrap_or(0.0);
+                let moving = prev_diff >= MOVE_DIFF || motion_diff >= MOVE_DIFF;
+                let since = t - last_kept_t;
+                keep = motion_diff >= KEEP_DIFF
+                    || motion_diff >= PRIORITY_DIFF
+                    || (moving && since >= 0.5 - 1e-4)
+                    || since >= 2.0 - 1e-4;
+            } else {
+                keep = true;
+                motion_diff = 0.0;
+            }
+            prev_frame = Some(img.clone());
+            if keep {
+                let motion = last_kept
+                    .as_ref()
+                    .map(|p| compute_frame_motion(p, &img))
+                    .unwrap_or_default();
+                frames.push(VideoFrame {
+                    t,
+                    image: img.clone(),
+                    motion,
+                    motion_diff,
+                });
+                last_kept = Some(img);
+                last_kept_t = t;
+                if frames.len() >= MAX_KEYFRAMES {
+                    break;
+                }
+            }
         }
-    }
+        idx
+    } else {
+        0
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = decoded_count;
+
     if frames.is_empty() {
         return Err("no video frames decoded".into());
     }
     if probe.duration_sec <= 0.1 {
-        probe.duration_sec = (frames.len() as f32) / fps;
+        probe.duration_sec = frames.last().map(|f| f.t + 1.0 / fps).unwrap_or(1.0);
     }
 
     let audio_pcm = if probe.has_audio {

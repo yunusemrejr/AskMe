@@ -8,6 +8,7 @@
 
 pub mod audio_net;
 pub mod concepts;
+pub mod detect;
 pub mod fft;
 pub mod projection;
 pub mod tensor;
@@ -15,6 +16,7 @@ pub mod text_net;
 pub mod vision_net;
 
 use audio_net::{AudioNet, AudioSummary};
+use detect::{Detection, Detector};
 use projection::{fuse_multimodal_streams, CrossModalAligner};
 use tensor::{EMBED_DIM, PERCEPTUAL_DIM};
 use text_net::{QueryEncoding, TextHDNet};
@@ -72,6 +74,7 @@ pub struct AskMeEncoder {
     pub text: TextHDNet,
     pub vision: VisionNet,
     pub audio: AudioNet,
+    pub detector: Detector,
 }
 
 impl AskMeEncoder {
@@ -82,6 +85,7 @@ impl AskMeEncoder {
             text: TextHDNet::new(),
             vision: VisionNet::new(),
             audio: AudioNet::new(),
+            detector: Detector::new(),
         }
     }
 
@@ -102,6 +106,12 @@ impl AskMeEncoder {
         img: &RgbImage,
     ) -> ([f32; EMBED_DIM], [f32; PERCEPTUAL_DIM], VisualSummary) {
         self.vision.encode_image(img, &self.aligner)
+    }
+
+    /// Detects class-labeled object bounding boxes with the embedded
+    /// AskMe-TinyDet neural detector.
+    pub fn detect_objects(&self, img: &RgbImage) -> Vec<Detection> {
+        self.detector.detect(img)
     }
 
     /// Encodes a 16 kHz mono audio window.
