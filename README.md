@@ -12,6 +12,7 @@ Drag and drop files, recursive folders, archives, PDFs, Office decks, source cod
   - Runs **`AskMe-PatchNet`** (`assets/patchnet.amp`, 43.9 KB int8 `AMP1` 6-stage DSConvNet, held-out int8 macro F1 **0.8565**, 0.0004 quantization drop) fused with grounded physical material/specular/contour cues to pinpoint every matching region `[x0, y0, x1, y1]` per frame or page.
 - **Blazing-Fast Hybrid Retrieval (`< 1 ms` median at 2,000 chunks)**:
   - **C11 AVX2+FMA SIMD Kernels** (`src/native/simd_kernels.c`, compiled via `build.rs` with runtime CPUID dispatch and portable scalar fallback) accelerate `f32`/`int8` dot products, 256-bit POPCNT Hamming scans, and NHWC 1×1 & 3×3 depthwise convolutions.
+  - **Find Media by Name**: photos, videos, and recordings match on their file name as well as on what they show or sound like.
   - **Two-Stage Hybrid Engine**: BM25+ inverted term/cluster postings + PatchNet/TinyDet attribute postings + 256-bit POPCNT binary coarse pre-filter + pure-Rust **HNSW** ANN graph (`M=16, M0=32`), fused with **Reciprocal Rank Fusion (RRF, k=60)** and **Multi-Region MaxSim Late Interaction**.
   - **Separate Clickable Multi-Match Results**: `AskMeIndex::search_matches` lists every distinct matching timestamp, region, page, or passage separately with calibrated relevance thresholds (no bogus `0.0%` noise hits).
 - **Document Visual Ingestion & Bounded OCR**:
