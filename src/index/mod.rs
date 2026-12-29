@@ -4,12 +4,14 @@
 //! and Separate Clickable Multi-Match Ranking Engine.
 
 pub mod ann;
+mod fast_hash;
 pub mod store;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use crate::index::ann::{HnswIndex, HNSW_EF_SEARCH};
+use crate::index::fast_hash::FastMap;
 use crate::ingest::{format_timestamp, get_file_chunk_extras, IngestedChunk, IngestedFile};
 use crate::ml::concepts::{
     explain_perceptual_match, is_stopword, lookup_concept, query_patch_target, stem, tokenize,
@@ -156,12 +158,11 @@ struct RegionScore {
 pub struct AskMeIndex {
     pub files: Vec<FileEntry>,
     pub chunks: Vec<IndexedChunk>,
-    /// Document frequency of each stem across indexed chunks (BM25+ IDF).
-    doc_freq: HashMap<String, usize>,
-    /// Inverted posting list: `stem -> Vec<(chunk_id, tf)>`.
-    term_postings: HashMap<String, Vec<(usize, u16)>>,
+    /// Inverted posting list: `stem -> Vec<(chunk_id, tf)>`. A list's length is the
+    /// stem's document frequency (BM25+ IDF).
+    term_postings: FastMap<String, Vec<(usize, u16)>>,
     /// Inverted posting list: `concept_cluster_id -> Vec<chunk_id>`.
-    cluster_postings: HashMap<u16, Vec<usize>>,
+    cluster_postings: FastMap<u16, Vec<usize>>,
     /// Inverted posting list per `PatchNet` attribute (`attrs[a] >= 110`).
     attr_postings: [Vec<usize>; PATCH_ATTRS],
     /// Inverted posting list per `TinyDet` object class (`0..20`).
@@ -177,7 +178,7 @@ pub struct AskMeIndex {
     /// Pure-Rust HNSW approximate nearest neighbor index over `Int8Vec`.
     hnsw: HnswIndex,
     /// Online corpus-learned NPMI co-occurrence neighbors (`stem -> top related stems`).
-    ppmi_neighbors: HashMap<String, Vec<(String, f32)>>,
+    ppmi_neighbors: FastMap<String, Vec<(String, f32)>>,
     /// Mean embedding vector for isotropic All-but-the-Top centering.
     mean_vec: [f32; EMBED_DIM],
 }
@@ -194,9 +195,8 @@ impl AskMeIndex {
         Self {
             files: Vec::new(),
             chunks: Vec::new(),
-            doc_freq: HashMap::new(),
-            term_postings: HashMap::new(),
-            cluster_postings: HashMap::new(),
+            term_postings: FastMap::default(),
+            cluster_postings: FastMap::default(),
             attr_postings: std::array::from_fn(|_| Vec::new()),
             class_postings: std::array::from_fn(|_| Vec::new()),
             chunk_lens: Vec::new(),
@@ -204,7 +204,7 @@ impl AskMeIndex {
             lower_texts: Vec::new(),
             sign_bits: Vec::new(),
             hnsw: HnswIndex::new(),
-            ppmi_neighbors: HashMap::new(),
+            ppmi_neighbors: FastMap::default(),
             mean_vec: [0.0; EMBED_DIM],
         }
     }
@@ -213,7 +213,6 @@ impl AskMeIndex {
     pub fn clear(&mut self) {
         self.files.clear();
         self.chunks.clear();
-        self.doc_freq.clear();
         self.term_postings.clear();
         self.cluster_postings.clear();
         for p in &mut self.attr_postings {
@@ -359,7 +358,6 @@ impl AskMeIndex {
     /// 256-bit sign sketches, HNSW ANN graph, NPMI co-occurrence graph, and
     /// isotropic mean vector.
     pub fn rebuild_online_stats(&mut self) {
-        self.doc_freq.clear();
         self.term_postings.clear();
         self.cluster_postings.clear();
         for p in &mut self.attr_postings {
@@ -386,21 +384,14 @@ impl AskMeIndex {
         self.lower_texts.reserve(n);
         self.sign_bits.reserve(n);
 
-        let mut total_len = 0u64;
-        let mut all_vecs = Vec::with_capacity(n);
-
-        for (cid, ch) in self.chunks.iter().enumerate() {
-            let deq = ch.embedding.dequantize();
-            for (m, &v) in self.mean_vec.iter_mut().zip(deq.iter()) {
-                *m += v / n_f;
-            }
-            all_vecs.push(ch.embedding.clone());
-            self.sign_bits.push(ch.embedding.sign_bits());
+        // Each chunk's text is analyzed independently of the others, so this part runs
+        // on every core while the ANN graph is built beside it.
+        let analyze = |ch: &IndexedChunk| -> ChunkTerms {
+            let mut tok_count = 0u32;
 
             let lower = ch.text.to_ascii_lowercase();
             // Count term frequencies from pre-lowercased text for true BM25+
-            let mut tf_map: HashMap<String, u16> = HashMap::new();
-            let mut tok_count = 0u32;
+            let mut tf_map: FastMap<String, u16> = FastMap::default();
             for tok in tokenize(&lower) {
                 if tok.len() <= 1 || is_stopword(&tok) {
                     continue;
@@ -412,14 +403,41 @@ impl AskMeIndex {
             }
             // Ensure filename/metadata stems present in `ch.stems` are also posted
             for s in &ch.stems {
-                tf_map.entry(s.clone()).or_insert(1);
+                if !tf_map.contains_key(s) {
+                    tf_map.insert(s.clone(), 1);
+                }
             }
             let clen = tok_count.max(ch.stems.len() as u32).min(u16::MAX as u32) as u16;
-            self.chunk_lens.push(clen);
-            total_len += clen as u64;
+            ChunkTerms {
+                lower,
+                tf: tf_map.into_iter().collect(),
+                clen,
+            }
+        };
+        let all_vecs: Vec<Int8Vec> = self.chunks.iter().map(|ch| ch.embedding.clone()).collect();
+        let (terms, hnsw) = std::thread::scope(|scope| {
+            let graph = scope.spawn(|| {
+                let mut h = HnswIndex::new();
+                h.rebuild(&all_vecs);
+                h
+            });
+            let terms = parallel_map(&self.chunks, analyze);
+            (terms, graph.join().expect("ANN graph builder panicked"))
+        });
+        self.hnsw = hnsw;
 
-            for (st, tf) in tf_map {
-                *self.doc_freq.entry(st.clone()).or_insert(0) += 1;
+        let mut total_len = 0u64;
+        for (cid, (ch, terms)) in self.chunks.iter().zip(terms).enumerate() {
+            let deq = ch.embedding.dequantize();
+            for (m, &v) in self.mean_vec.iter_mut().zip(deq.iter()) {
+                *m += v / n_f;
+            }
+            self.sign_bits.push(ch.embedding.sign_bits());
+            self.chunk_lens.push(terms.clen);
+            total_len += terms.clen as u64;
+            self.lower_texts.push(terms.lower);
+
+            for (st, tf) in terms.tf {
                 self.term_postings.entry(st).or_default().push((cid, tf));
             }
             for &cl in &ch.clusters {
@@ -456,61 +474,72 @@ impl AskMeIndex {
                     self.class_postings[c].push(cid);
                 }
             }
-
-            self.lower_texts.push(lower);
         }
 
         self.avg_chunk_len = ((total_len as f32) / n_f).max(1.0);
-        self.hnsw.rebuild(&all_vecs);
+        self.rebuild_cooccurrence_graph();
+    }
 
-        // Online NPMI semantic co-occurrence graph across textual chunks
-        let mut pair_counts: HashMap<(String, String), usize> = HashMap::new();
-        for ch in &self.chunks {
-            if !ch.modality.is_textual() {
-                continue;
+    /// Learns which words appear together in this corpus (online NPMI over textual
+    /// chunks), used to softly expand queries.
+    fn rebuild_cooccurrence_graph(&mut self) {
+        // Words are numbered so counting millions of pairs needs no string copies.
+        let mut ids: FastMap<&str, Option<u32>> = FastMap::default();
+        let mut words: Vec<(&str, f32)> = Vec::new();
+        let mut pair_counts: FastMap<u64, u32> = FastMap::default();
+        let mut chunk_ids: Vec<u32> = Vec::with_capacity(20);
+        for ch in self.chunks.iter().filter(|ch| ch.modality.is_textual()) {
+            chunk_ids.clear();
+            for st in ch.stems.iter().take(20).filter(|s| s.len() >= 3) {
+                let id = *ids.entry(st).or_insert_with(|| {
+                    // A pair must occur twice to count, so both of its words must too.
+                    let df = self.term_postings.get(st).map_or(0, Vec::len);
+                    (df >= 2).then(|| {
+                        words.push((st, df as f32));
+                        (words.len() - 1) as u32
+                    })
+                });
+                chunk_ids.extend(id);
             }
-            let cap = ch.stems.len().min(20);
-            for i in 0..cap {
-                let a = &ch.stems[i];
-                if a.len() < 3 {
-                    continue;
-                }
-                for j in (i + 1)..cap {
-                    let b = &ch.stems[j];
-                    if b.len() < 3 || a == b {
-                        continue;
+            for (i, &a) in chunk_ids.iter().enumerate() {
+                for &b in &chunk_ids[i + 1..] {
+                    if a != b {
+                        let key = ((a.min(b) as u64) << 32) | a.max(b) as u64;
+                        *pair_counts.entry(key).or_insert(0) += 1;
                     }
-                    let key = if a < b {
-                        (a.clone(), b.clone())
-                    } else {
-                        (b.clone(), a.clone())
-                    };
-                    *pair_counts.entry(key).or_insert(0) += 1;
                 }
             }
         }
-        let total_docs = n.max(2) as f32;
-        let mut temp_adj: HashMap<String, Vec<(String, f32)>> = HashMap::new();
-        for ((a, b), cnt) in pair_counts {
+
+        let total_docs = self.chunks.len().max(2) as f32;
+        let mut adjacency: Vec<Vec<(u32, f32)>> = vec![Vec::new(); words.len()];
+        for (key, cnt) in pair_counts {
             if cnt < 2 {
                 continue;
             }
-            let df_a = *self.doc_freq.get(&a).unwrap_or(&1) as f32;
-            let df_b = *self.doc_freq.get(&b).unwrap_or(&1) as f32;
+            let (a, b) = ((key >> 32) as u32, key as u32);
+            let (df_a, df_b) = (words[a as usize].1, words[b as usize].1);
             let pmi = ((cnt as f32 * total_docs) / (df_a * df_b)).ln();
             let neg_log_pab = (total_docs / (cnt as f32)).ln().max(0.5);
             let npmi = pmi / neg_log_pab;
             if npmi > 0.32 {
                 let w = npmi.clamp(0.25, 0.92);
-                temp_adj.entry(a.clone()).or_default().push((b.clone(), w));
-                temp_adj.entry(b).or_default().push((a, w));
+                adjacency[a as usize].push((b, w));
+                adjacency[b as usize].push((a, w));
             }
         }
-        for (term, mut nbrs) in temp_adj {
-            nbrs.sort_by(|x, y| y.1.total_cmp(&x.1));
+        let mut neighbors = FastMap::default();
+        for (id, mut nbrs) in adjacency.into_iter().enumerate().filter(|(_, n)| !n.is_empty()) {
+            // Ties break alphabetically so the same corpus always searches the same way.
+            nbrs.sort_by(|x, y| {
+                y.1.total_cmp(&x.1)
+                    .then_with(|| words[x.0 as usize].0.cmp(words[y.0 as usize].0))
+            });
             nbrs.truncate(6);
-            self.ppmi_neighbors.insert(term, nbrs);
+            let named = nbrs.iter().map(|&(n, w)| (words[n as usize].0.to_string(), w)).collect();
+            neighbors.insert(words[id].0.to_string(), named);
         }
+        self.ppmi_neighbors = neighbors;
     }
 
     /// Flat individually clickable multi-match hybrid search (RRF k=60 + Multi-Region
@@ -607,7 +636,7 @@ impl AskMeIndex {
         let patch_target = query_patch_target(&q.facets);
 
         // Expand query stems softly via corpus-learned NPMI neighbors
-        let mut expanded_stems: HashMap<String, f32> = HashMap::new();
+        let mut expanded_stems: BTreeMap<String, f32> = BTreeMap::new();
         for facet in &q.facets {
             if facet.negated {
                 continue;
@@ -896,7 +925,7 @@ impl AskMeIndex {
         q: &QueryEncoding,
         patch_target: &PatchQueryTarget,
         query_i8: &Int8Vec,
-        expanded_stems: &HashMap<String, f32>,
+        expanded_stems: &BTreeMap<String, f32>,
         positive_class_mask: u32,
         modality_filter: Option<Modality>,
     ) -> Vec<usize> {
@@ -962,7 +991,7 @@ impl AskMeIndex {
         }
         let mut bm25_vec: Vec<(usize, f32)> = bm25_acc.into_iter().collect();
         if bm25_vec.len() > 80 {
-            bm25_vec.select_nth_unstable_by(80, |a, b| b.1.total_cmp(&a.1));
+            bm25_vec.select_nth_unstable_by(80, by_score_then_id);
             bm25_vec.truncate(80);
         }
         for (cid, _) in bm25_vec {
@@ -997,7 +1026,7 @@ impl AskMeIndex {
         }
         let mut attr_vec: Vec<(usize, f32)> = attr_hits.into_iter().collect();
         if attr_vec.len() > 80 {
-            attr_vec.select_nth_unstable_by(80, |a, b| b.1.total_cmp(&a.1));
+            attr_vec.select_nth_unstable_by(80, by_score_then_id);
             attr_vec.truncate(80);
         }
         for (cid, _) in attr_vec {
@@ -1016,6 +1045,9 @@ impl AskMeIndex {
             }
         }
 
+        // Candidates were collected through hash maps: put them in a fixed order so equal
+        // scores always rank the same way and a query gives the same answer every time.
+        out.sort_unstable();
         out
     }
 
@@ -1093,7 +1125,7 @@ impl AskMeIndex {
         q: &QueryEncoding,
         q_centered: &[f32; EMBED_DIM],
         patch_target: &PatchQueryTarget,
-        expanded_stems: &HashMap<String, f32>,
+        expanded_stems: &BTreeMap<String, f32>,
         total_chunks: f32,
         facet_class_masks: &[u32],
         facet_is_obj: &[bool],
@@ -1157,7 +1189,7 @@ impl AskMeIndex {
         for (fi, facet) in q.facets.iter().enumerate() {
             let f_is_obj = facet_is_obj[fi];
             let f_cls_mask = facet_class_masks[fi];
-            let df = *self.doc_freq.get(&facet.stem).unwrap_or(&0) as f32;
+            let df = self.term_postings.get(&facet.stem).map_or(0, Vec::len) as f32;
             let idf = (((total_chunks + 1.0) / (df + 0.5)).ln() + 0.35).clamp(0.4, 3.0);
 
             if effective_mod.is_textual() {
@@ -1349,8 +1381,37 @@ impl AskMeIndex {
     }
 }
 
+/// Search terms of one chunk, ready to be merged into the inverted index.
+struct ChunkTerms {
+    lower: String,
+    tf: Vec<(String, u16)>,
+    clen: u16,
+}
+
+/// Maps `f` over `items` on all cores, keeping the order of `items`.
+fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    if threads == 1 || items.len() < 256 {
+        return items.iter().map(f).collect();
+    }
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = items
+            .chunks(items.len().div_ceil(threads))
+            .map(|part| scope.spawn(|| part.iter().map(&f).collect::<Vec<R>>()))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("index worker panicked"))
+            .collect()
+    })
+}
+
+fn by_score_then_id(a: &(usize, f32), b: &(usize, f32)) -> std::cmp::Ordering {
+    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+}
+
 fn build_rank_map(items: &mut [(usize, f32)]) -> HashMap<usize, usize> {
-    items.sort_by(|a, b| b.1.total_cmp(&a.1));
+    items.sort_by(by_score_then_id);
     let mut map = HashMap::with_capacity(items.len());
     for (rank, &(cid, _)) in items.iter().enumerate() {
         map.insert(cid, rank);

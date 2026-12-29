@@ -13,6 +13,7 @@ Drag and drop files, recursive folders, archives, PDFs, Office decks, source cod
 - **Blazing-Fast Hybrid Retrieval (`< 1 ms` median at 2,000 chunks)**:
   - **C11 AVX2+FMA SIMD Kernels** (`src/native/simd_kernels.c`, compiled via `build.rs` with runtime CPUID dispatch and portable scalar fallback) accelerate `f32`/`int8` dot products, 256-bit POPCNT Hamming scans, and NHWC 1×1 & 3×3 depthwise convolutions.
   - **Two-Stage Hybrid Engine**: BM25+ inverted term/cluster postings + PatchNet/TinyDet attribute postings + 256-bit POPCNT binary coarse pre-filter + pure-Rust **HNSW** ANN graph (`M=16, M0=32`), fused with **Reciprocal Rank Fusion (RRF, k=60)** and **Multi-Region MaxSim Late Interaction**.
+  - **Fast Start, Stable Ranking**: index tables and the ANN graph are rebuilt in parallel when the app opens, and equal scores break ties in a fixed order, so the same query always returns the same results.
   - **Separate Clickable Multi-Match Results**: `AskMeIndex::search_matches` lists every distinct matching timestamp, region, page, or passage separately with calibrated relevance thresholds (no bogus `0.0%` noise hits).
 - **Document Visual Ingestion & Bounded OCR**:
   - Extracts embedded images natively from `.docx`, `.pptx`, `.xlsx`, `.odt`, `.odp`, `.ods`, `.epub`, and local HTML/Markdown images, and renders PDF pages via `pdftoppm` so vector icons, charts, and diagrams inside PDFs are visually searchable and pinpointed.
