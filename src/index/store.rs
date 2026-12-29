@@ -5,8 +5,9 @@
 //! `VisualRegion` descriptors (`PatchNet` 32 attrs), `visual_ref`, and audio
 //! waveforms with zero serde/JSON overhead.
 
-use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::index::{AskMeIndex, FileEntry, IndexedChunk};
@@ -28,7 +29,13 @@ const MAX_CHUNKS: usize = 5_000_000;
 const MAX_TRACKS_PER_FILE: usize = 65_536;
 const MAX_OBJECTS_PER_CHUNK: usize = 1_024;
 const MAX_REGIONS_PER_CHUNK: usize = 256;
-const MAX_STR_BYTES: usize = 16 * 1024 * 1024;
+/// A section can be as large as the largest file read into memory (64 MB), and up to
+/// three times that when invalid bytes are replaced.
+const MAX_STR_BYTES: usize = 256 * 1024 * 1024;
+const MAX_WAVEFORM_BARS: usize = 65_536;
+const MAX_STEMS_PER_CHUNK: usize = 50_000_000;
+/// Cluster ids are distinct `u16` values.
+const MAX_CLUSTERS_PER_CHUNK: usize = 65_536;
 
 /// Returns the default user-level index storage path (`~/.local/share/askme/index.akm`).
 pub fn default_index_path() -> PathBuf {
@@ -46,14 +53,89 @@ pub fn default_index_path() -> PathBuf {
     base.join("askme").join("index.akm")
 }
 
-/// Saves an [`AskMeIndex`] atomically (write temp + rename) to `path`.
+/// An index opened by [`load_or_recover`].
+pub struct OpenedIndex {
+    pub index: AskMeIndex,
+    /// Explains what happened when the existing file could not be read. The file is
+    /// kept under another name, so saving `index` never destroys it.
+    pub notice: Option<String>,
+}
+
+/// Opens the index at `path`, starting empty when there is none yet.
+///
+/// A file that exists but cannot be read (damaged, truncated, or written by a newer
+/// version) is moved aside first. Callers save to the same path right after indexing,
+/// which would otherwise silently replace everything the user had indexed.
+pub fn load_or_recover(path: &Path) -> Result<OpenedIndex, String> {
+    if matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound) {
+        return Ok(OpenedIndex {
+            index: AskMeIndex::new(),
+            notice: None,
+        });
+    }
+    let reason = match load_index(path) {
+        Ok(index) => return Ok(OpenedIndex { index, notice: None }),
+        Err(e) => e,
+    };
+    let kept = unused_sibling(path, "unreadable");
+    fs::rename(path, &kept).map_err(|e| {
+        format!(
+            "the index at {} could not be read ({reason}) or set aside ({e})",
+            path.display()
+        )
+    })?;
+    Ok(OpenedIndex {
+        index: AskMeIndex::new(),
+        notice: Some(format!(
+            "The index could not be read ({reason}). It was kept as {}. Add your files again to build a new one.",
+            kept.display()
+        )),
+    })
+}
+
+/// Returns `<path>.<tag>`, or `<path>.<tag>-2`, `-3`, ... if that name is taken.
+fn unused_sibling(path: &Path, tag: &str) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    (1..)
+        .map(|n| {
+            path.with_file_name(if n == 1 {
+                format!("{name}.{tag}")
+            } else {
+                format!("{name}.{tag}-{n}")
+            })
+        })
+        .find(|p| fs::symlink_metadata(p).is_err())
+        .expect("unbounded range")
+}
+
+/// Removes a half-written temporary index unless the save completed.
+struct TempIndex(Option<PathBuf>);
+impl Drop for TempIndex {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Saves an [`AskMeIndex`] atomically and durably (write temp, sync, rename) to `path`.
+///
+/// The file holds the text of everything indexed, so only its owner may read it.
 pub fn save_index(index: &AskMeIndex, path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create index dir failed: {e}"))?;
     }
-    let tmp = path.with_extension("akm.tmp");
+    // Per-process name: the app and a CLI run may save at the same moment.
+    let tmp = path.with_extension(format!("{}.akm.tmp", std::process::id()));
+    let mut guard = TempIndex(Some(tmp.clone()));
     {
-        let file = File::create(&tmp).map_err(|e| format!("create temp index failed: {e}"))?;
+        let _ = fs::remove_file(&tmp);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("create temp index failed: {e}"))?;
         let mut w = BufWriter::new(file);
 
         w.write_all(MAGIC).map_err(io_err)?;
@@ -150,8 +232,14 @@ pub fn save_index(index: &AskMeIndex, path: &Path) -> Result<(), String> {
             }
         }
         w.flush().map_err(io_err)?;
+        // Without this, a power cut after the rename can leave an empty index behind.
+        w.get_ref().sync_all().map_err(io_err)?;
     }
     fs::rename(&tmp, path).map_err(|e| format!("atomic index rename failed: {e}"))?;
+    guard.0 = None;
+    if let Some(dir) = path.parent().and_then(|p| File::open(p).ok()) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
@@ -200,7 +288,10 @@ pub fn load_index(path: &Path) -> Result<AskMeIndex, String> {
         if duration_sec < 0.0 {
             return Err("negative duration_sec in index".into());
         }
-        let wf_len = (read_u32(&mut r)? as usize).min(1024);
+        let wf_len = read_u32(&mut r)? as usize;
+        if wf_len > MAX_WAVEFORM_BARS {
+            return Err(format!("waveform length {wf_len} exceeds cap"));
+        }
         let mut waveform = vec![0u8; wf_len];
         r.read_exact(&mut waveform).map_err(io_err)?;
         let mut tracks = Vec::new();
@@ -262,12 +353,20 @@ pub fn load_index(path: &Path) -> Result<AskMeIndex, String> {
         r.read_exact(&mut raw_u8).map_err(io_err)?;
         let data = raw_u8.map(|b| b as i8);
 
-        let stem_cnt = (read_u32(&mut r)? as usize).min(4096);
+        // Every count read here must match what `save_index` wrote: reading fewer items
+        // than were stored would shift everything after them.
+        let stem_cnt = read_u32(&mut r)? as usize;
+        if stem_cnt > MAX_STEMS_PER_CHUNK {
+            return Err(format!("stem count {stem_cnt} exceeds cap"));
+        }
         let mut stems = Vec::with_capacity(stem_cnt.min(512));
         for _ in 0..stem_cnt {
             stems.push(read_str(&mut r)?);
         }
-        let cl_cnt = (read_u32(&mut r)? as usize).min(512);
+        let cl_cnt = read_u32(&mut r)? as usize;
+        if cl_cnt > MAX_CLUSTERS_PER_CHUNK {
+            return Err(format!("cluster count {cl_cnt} exceeds cap"));
+        }
         let mut clusters = Vec::with_capacity(cl_cnt);
         for _ in 0..cl_cnt {
             clusters.push(read_u16(&mut r)?);
@@ -420,8 +519,12 @@ fn read_str<R: Read>(r: &mut R) -> Result<String, String> {
     if len > MAX_STR_BYTES {
         return Err(format!("string length {len} exceeds safety cap"));
     }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).map_err(io_err)?;
+    // Grows as data arrives, so a damaged length cannot allocate memory by itself.
+    let mut buf = Vec::with_capacity(len.min(4096));
+    r.take(len as u64).read_to_end(&mut buf).map_err(io_err)?;
+    if buf.len() != len {
+        return Err("index ends in the middle of a text".into());
+    }
     Ok(String::from_utf8_lossy(&buf).to_string())
 }
 
@@ -527,6 +630,79 @@ mod tests {
         assert_eq!(reg.attrs[0], 240);
         assert_eq!(reg.attrs[10], 220);
         assert_eq!(reg.label, "metallic foil icon");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("askme_store_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn unreadable_index_is_kept_and_never_overwritten() {
+        let dir = temp_dir("recover");
+        let path = dir.join("idx.akm");
+        assert!(load_or_recover(&path).unwrap().notice.is_none(), "no index yet is normal");
+
+        save_index(&sample_index(), &path).unwrap();
+        assert_eq!(load_or_recover(&path).unwrap().index.files.len(), 1);
+
+        // Damage it twice: each unreadable file must survive under its own name.
+        let mut damaged = std::fs::read(&path).unwrap();
+        damaged.truncate(damaged.len() / 2);
+        for kept in ["idx.akm.unreadable", "idx.akm.unreadable-2"] {
+            std::fs::write(&path, &damaged).unwrap();
+            let opened = load_or_recover(&path).unwrap();
+            assert!(opened.index.files.is_empty());
+            assert!(opened.notice.unwrap().contains(kept));
+            save_index(&opened.index, &path).unwrap();
+            assert_eq!(std::fs::read(dir.join(kept)).unwrap(), damaged);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sections_with_many_words_do_not_corrupt_what_follows() {
+        // One minified JSON file is enough to get a section like this.
+        let mut idx = sample_index();
+        idx.files[0].waveform = vec![7; 5000];
+        let mut big = idx.chunks[0].clone();
+        big.stems = (0..20_000).map(|i| format!("word{i}")).collect();
+        big.clusters = (0..2_000).collect();
+        big.text = "x".repeat(17 * 1024 * 1024);
+        idx.chunks.insert(0, big);
+
+        let dir = temp_dir("many_words");
+        let path = dir.join("idx.akm");
+        save_index(&idx, &path).unwrap();
+        let loaded = load_index(&path).unwrap();
+        assert_eq!(loaded.files[0].waveform.len(), 5000);
+        assert_eq!(loaded.chunks[0].stems.len(), 20_000);
+        assert_eq!(loaded.chunks[0].clusters.len(), 2_000);
+        assert_eq!(loaded.chunks[1].text, "scene");
+        assert_eq!(loaded.chunks[1].regions[0].label, "metallic foil icon");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_index_is_private_and_leaves_no_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("private");
+        let path = dir.join("idx.akm");
+        save_index(&sample_index(), &path).unwrap();
+        // An index written by an earlier version tightens on the next save.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_index(&sample_index(), &path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // A failed save must clean up and keep the previous index.
+        let blocked = dir.join("dir.akm");
+        std::fs::create_dir_all(blocked.join("x")).unwrap();
+        assert!(save_index(&sample_index(), &blocked).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

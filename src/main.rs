@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use askme::index::store::{default_index_path, load_index, save_index};
+use askme::index::store::{default_index_path, load_index, load_or_recover, save_index};
 use askme::index::AskMeIndex;
 use askme::ingest::ingest_paths_parallel;
 use askme::ml::AskMeEncoder;
@@ -137,12 +137,28 @@ fn run_cli(
 
     let mut index = if clear_index {
         AskMeIndex::new()
+    } else if paths.is_empty() && index_path.exists() {
+        // Only reading: report a problem, but leave the file where it is.
+        load_index(&index_path).unwrap_or_else(|e| {
+            eprintln!("Error: could not read the index at {}: {e}", index_path.display());
+            std::process::exit(1);
+        })
     } else {
-        load_index(&index_path).unwrap_or_else(|_| AskMeIndex::new())
+        let opened = load_or_recover(&index_path).unwrap_or_else(|e| {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        });
+        if let Some(notice) = opened.notice {
+            eprintln!("Warning: {notice}");
+        }
+        opened.index
     };
 
     if clear_index && paths.is_empty() {
-        let _ = save_index(&index, &index_path);
+        if let Err(e) = save_index(&index, &index_path) {
+            eprintln!("Error: could not clear the index: {e}");
+            std::process::exit(1);
+        }
         println!("Cleared index at {}", index_path.display());
         return;
     }
@@ -154,7 +170,8 @@ fn run_cli(
         let added_chunks: usize = ingested.iter().map(|f| f.chunks.len()).sum();
         index.upsert_files(ingested);
         if let Err(e) = save_index(&index, &index_path) {
-            eprintln!("Warning: could not persist index: {e}");
+            eprintln!("Error: could not save the index: {e}");
+            std::process::exit(1);
         }
         println!(
             "Ingested {added_files} files ({added_chunks} chunks) in {:.1} ms (model init {:.2} ms, InfoNCE loss {:.3})",

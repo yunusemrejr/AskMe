@@ -24,6 +24,7 @@ Drag and drop files, recursive folders, archives, PDFs, Office decks, source cod
   - Crisp **Studio Light** (default) and **Studio Dark** (`Dark`/`Light` toggle or `D`) themes with WCAG >= 4.5:1 contrast, clean action hierarchy, and zero third-party UI crates.
   - **Flat Clickable Multi-Match Stream**: Cropped visual thumbnails for images, document visuals, and video hit frames, spatial region badges (`Top-Left`, `Bottom-Right`, `00:06`, `Slide Img`), and live Sieve-Filter modality counts.
   - **Precision Spatial & Temporal Inspector**: Vermilion corner-bracket pinpoint overlays, **2× Optical Loupe Zoom** inset for small visual targets, multi-match clickable pin timeline scrubber with timestamps, `24px` clickable Document Match Minimap, and synchronous/cached + generation-tagged async previews.
+  - **Safe Index**: the saved index is readable only by you, survives crashes mid-save, and is set aside (never overwritten) if it cannot be read. `Clear` asks first.
   - Attribution footer: `a project by yunusemrevurgun.com, part of his Penguin Apps collection`.
 
 ## Quick Start
