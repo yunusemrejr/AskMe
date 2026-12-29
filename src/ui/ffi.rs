@@ -123,6 +123,16 @@ pub struct cairo_text_extents_t {
     pub y_advance: c_double,
 }
 
+/// ABI-matched `GtkAllocation` (`GdkRectangle`).
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct GtkAllocation {
+    pub x: gint,
+    pub y: gint,
+    pub width: gint,
+    pub height: gint,
+}
+
 /// Oversized 8-byte-aligned stack buffer for `GtkTextIter` (`sizeof == 80`).
 #[repr(C, align(8))]
 pub struct GtkTextIter {
@@ -249,6 +259,7 @@ extern "C" {
     pub fn gtk_widget_grab_focus(widget: *mut GtkWidget);
     pub fn gtk_widget_has_focus(widget: *mut GtkWidget) -> gboolean;
     pub fn gtk_widget_add_events(widget: *mut GtkWidget, events: gint);
+    pub fn gtk_widget_get_allocation(widget: *mut GtkWidget, allocation: *mut GtkAllocation);
     pub fn gtk_widget_get_allocated_width(widget: *mut GtkWidget) -> gint;
     pub fn gtk_widget_get_allocated_height(widget: *mut GtkWidget) -> gint;
     pub fn gtk_widget_set_tooltip_text(widget: *mut GtkWidget, text: *const c_char);
@@ -299,6 +310,7 @@ extern "C" {
     pub fn gtk_adjustment_get_value(adj: *mut GtkAdjustment) -> c_double;
     pub fn gtk_adjustment_get_upper(adj: *mut GtkAdjustment) -> c_double;
     pub fn gtk_adjustment_get_page_size(adj: *mut GtkAdjustment) -> c_double;
+    pub fn gtk_adjustment_clamp_page(adj: *mut GtkAdjustment, lower: c_double, upper: c_double);
     pub fn gtk_adjustment_set_value(adj: *mut GtkAdjustment, value: c_double);
 
     // Controls: Entry, Label, Button, ListBox, DrawingArea
