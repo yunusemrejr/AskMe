@@ -15,6 +15,9 @@
 //!    purely visual facet (such as visual darkness) while still rewarding
 //!    multimodal videos and text that satisfy all facets simultaneously.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use crate::ml::tensor::PERCEPTUAL_DIM;
 
 /// The 64 grounded perceptual-semantic axes bridging Language, Vision, Audio,
@@ -928,9 +931,19 @@ pub fn stem(word: &str) -> String {
     w
 }
 
+/// Position of `s` in [`LEXICON`]. Every word of every document is looked up several
+/// times while indexing, so this must not scan the lexicon.
+fn lexicon_position(s: &str) -> Option<usize> {
+    static BY_STEM: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
+    BY_STEM
+        .get_or_init(|| LEXICON.iter().enumerate().map(|(i, e)| (e.stem, i)).collect())
+        .get(s)
+        .copied()
+}
+
 /// Exact lookup in [`LEXICON`].
 fn lookup_lexicon_exact(s: &str) -> Option<&'static LexEntry> {
-    LEXICON.iter().find(|e| e.stem == s)
+    lexicon_position(s).map(|i| &LEXICON[i])
 }
 
 /// Looks up a token (raw or stemmed) in [`LEXICON`], returning its semantic
@@ -945,11 +958,10 @@ pub fn lookup_concept(raw_token: &str) -> Option<(u16, &'static [(usize, f32)])>
     }
     // Prefix fallback for longer derived forms (e.g., "nocturnally" -> "nocturn")
     if st.len() >= 5 {
-        for e in LEXICON {
-            if e.stem.len() >= 4 && st.starts_with(e.stem) && (st.len() - e.stem.len()) <= 3 {
-                return Some((e.cluster, e.axes));
-            }
-        }
+        return (st.len().saturating_sub(3).max(4)..st.len())
+            .filter_map(|n| lexicon_position(st.get(..n)?))
+            .min()
+            .map(|i| (LEXICON[i].cluster, LEXICON[i].axes));
     }
     None
 }
@@ -1421,5 +1433,30 @@ mod tests {
         assert_eq!(target.color_hint, Some(0)); // red
         assert_eq!(target.position_hint, Some(0)); // top-left (0*3+0)
         assert!(target.weights[15] >= 0.9); // warning_sign
+    }
+
+    #[test]
+    fn indexed_lexicon_lookup_agrees_with_a_full_scan() {
+        let scan = |raw: &str| -> Option<u16> {
+            let exact = |s: &str| LEXICON.iter().find(|e| e.stem == s).map(|e| e.cluster);
+            let st = stem(raw);
+            exact(raw).or_else(|| exact(&st)).or_else(|| {
+                LEXICON
+                    .iter()
+                    .find(|e| {
+                        st.len() >= 5
+                            && e.stem.len() >= 4
+                            && st.starts_with(e.stem)
+                            && st.len() - e.stem.len() <= 3
+                    })
+                    .map(|e| e.cluster)
+            })
+        };
+        for e in LEXICON {
+            for suffix in ["", "s", "ly", "ing", "xq", "xyz", "wxyz", "é", "ışı"] {
+                let word = format!("{}{suffix}", e.stem);
+                assert_eq!(lookup_concept(&word).map(|(c, _)| c), scan(&word), "{word}");
+            }
+        }
     }
 }

@@ -67,6 +67,42 @@ impl Ord for MaxCand {
     }
 }
 
+/// Reusable visited-set: bumping the epoch clears it in O(1) instead of O(nodes),
+/// which otherwise dominates graph construction as the corpus grows.
+struct Visited {
+    stamps: Vec<u32>,
+    epoch: u32,
+}
+
+impl Visited {
+    fn new(n: usize) -> Self {
+        Self {
+            stamps: vec![0; n],
+            epoch: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamps.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    /// Marks `id`, returning `true` the first time it is seen since `reset`.
+    #[inline]
+    fn insert(&mut self, id: usize) -> bool {
+        match self.stamps.get_mut(id) {
+            Some(s) if *s != self.epoch => {
+                *s = self.epoch;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Compact pure-Rust HNSW approximate nearest neighbor index over [`Int8Vec`].
 #[derive(Clone, Debug, Default)]
 pub struct HnswIndex {
@@ -76,8 +112,9 @@ pub struct HnswIndex {
     inv_norms: Vec<f32>,
     /// Contiguous 256-bit sign sketches for ultra-fast POPCNT coarse scans.
     pub sign_bits: Vec<[u64; 4]>,
-    /// Per-node adjacency lists indexed by `layers[node][level]`.
-    layers: Vec<Vec<Vec<usize>>>,
+    /// Per-node adjacency lists indexed by `layers[node][level]`, each neighbor stored
+    /// with its distance so pruning a full list never recomputes dot products.
+    layers: Vec<Vec<Vec<(u32, f32)>>>,
     /// Global entry point node id.
     entry: Option<usize>,
     /// Maximum layer index currently in the graph.
@@ -125,6 +162,7 @@ impl HnswIndex {
 
         let m_mult = 1.0 / (HNSW_M as f32).ln();
         self.layers.reserve(n);
+        let mut visited = Visited::new(n);
 
         for id in 0..n {
             let level = deterministic_level(id, m_mult);
@@ -148,26 +186,26 @@ impl HnswIndex {
                 let mut ep_list = vec![(cur_ep, cur_dist)];
                 for l in (0..=top_connect).rev() {
                     let cap = if l == 0 { HNSW_M0 } else { HNSW_M };
-                    let candidates =
-                        self.search_layer(&self.vecs[id], q_inv, &ep_list, HNSW_EF_CONSTRUCTION, l);
-                    let selected: Vec<usize> = candidates.iter().take(cap).map(|c| c.id).collect();
-                    node_layers[l] = selected.clone();
+                    let candidates = self.search_layer(
+                        &self.vecs[id],
+                        q_inv,
+                        &ep_list,
+                        HNSW_EF_CONSTRUCTION,
+                        l,
+                        &mut visited,
+                    );
+                    node_layers[l] = candidates
+                        .iter()
+                        .take(cap)
+                        .map(|c| (c.id as u32, c.dist))
+                        .collect();
 
-                    for &nb in &selected {
-                        if l < self.layers[nb].len() {
-                            self.layers[nb][l].push(id);
-                            if self.layers[nb][l].len() > cap {
-                                let nb_vec = self.vecs[nb].clone();
-                                let nb_inv = self.inv_norms[nb];
-                                let mut scored: Vec<(usize, f32)> = self.layers[nb][l]
-                                    .iter()
-                                    .map(|&x| {
-                                        (x, cos_dist_i8(&nb_vec, nb_inv, &self.vecs[x], self.inv_norms[x]))
-                                    })
-                                    .collect();
-                                scored.sort_by(|a, b| a.1.total_cmp(&b.1));
-                                scored.truncate(cap);
-                                self.layers[nb][l] = scored.into_iter().map(|(x, _)| x).collect();
+                    for &(nb, dist) in &node_layers[l] {
+                        if let Some(back) = self.layers[nb as usize].get_mut(l) {
+                            back.push((id as u32, dist));
+                            if back.len() > cap {
+                                back.sort_by(|a, b| a.1.total_cmp(&b.1));
+                                back.truncate(cap);
                             }
                         }
                     }
@@ -220,7 +258,9 @@ impl HnswIndex {
             cur_dist = next_dist;
         }
 
-        let candidates = self.search_layer(query, q_inv, &[(cur_ep, cur_dist)], ef_eff, 0);
+        let mut visited = Visited::new(self.vecs.len());
+        let candidates =
+            self.search_layer(query, q_inv, &[(cur_ep, cur_dist)], ef_eff, 0, &mut visited);
         candidates
             .into_iter()
             .take(top_k)
@@ -262,7 +302,8 @@ impl HnswIndex {
         loop {
             let mut improved = false;
             if let Some(nbrs) = self.layers.get(ep).and_then(|ls| ls.get(level)) {
-                for &nb in nbrs {
+                for &(nb, _) in nbrs {
+                    let nb = nb as usize;
                     let d = cos_dist_i8(query, q_inv, &self.vecs[nb], self.inv_norms[nb]);
                     if d < ep_dist {
                         ep_dist = d;
@@ -285,14 +326,14 @@ impl HnswIndex {
         entry_points: &[(usize, f32)],
         ef: usize,
         level: usize,
+        visited: &mut Visited,
     ) -> Vec<MaxCand> {
-        let mut visited = vec![0u8; self.vecs.len()];
+        visited.reset();
         let mut candidates: BinaryHeap<MinCand> = BinaryHeap::with_capacity(ef * 2);
         let mut results: BinaryHeap<MaxCand> = BinaryHeap::with_capacity(ef + 1);
 
         for &(ep, d) in entry_points {
-            if ep < visited.len() && visited[ep] == 0 {
-                visited[ep] = 1;
+            if visited.insert(ep) {
                 candidates.push(MinCand { dist: d, id: ep });
                 results.push(MaxCand { dist: d, id: ep });
             }
@@ -307,11 +348,11 @@ impl HnswIndex {
                 break;
             }
             if let Some(nbrs) = self.layers.get(cur.id).and_then(|ls| ls.get(level)) {
-                for &nb in nbrs {
-                    if nb >= visited.len() || visited[nb] != 0 {
+                for &(nb, _) in nbrs {
+                    let nb = nb as usize;
+                    if !visited.insert(nb) {
                         continue;
                     }
-                    visited[nb] = 1;
                     let d = cos_dist_i8(query, q_inv, &self.vecs[nb], self.inv_norms[nb]);
                     let worst_now = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
                     if results.len() < ef || d < worst_now {
@@ -394,5 +435,19 @@ mod tests {
         let h_hits = hnsw.hamming_topk(&q.sign_bits(), 16);
         assert_eq!(h_hits[0].0, target);
         assert_eq!(h_hits[0].1, 0);
+    }
+
+    #[test]
+    fn visited_set_forgets_everything_on_reset_even_when_the_epoch_wraps() {
+        let mut v = Visited::new(3);
+        v.reset();
+        assert!(v.insert(1));
+        assert!(!v.insert(1));
+        assert!(!v.insert(99), "unknown ids are never new");
+        v.epoch = u32::MAX;
+        v.stamps = vec![1, u32::MAX, 0];
+        assert!(!v.insert(1));
+        v.reset();
+        assert!((0..3).all(|id| v.insert(id)));
     }
 }
