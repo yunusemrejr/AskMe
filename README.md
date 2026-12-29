@@ -17,6 +17,7 @@ Drag and drop files, recursive folders, archives, PDFs, Office decks, source cod
 - **Document Visual Ingestion & Bounded OCR**:
   - Extracts embedded images natively from `.docx`, `.pptx`, `.xlsx`, `.odt`, `.odp`, `.ods`, `.epub`, and local HTML/Markdown images, and renders PDF pages via `pdftoppm` so vector icons, charts, and diagrams inside PDFs are visually searchable and pinpointed.
   - Runs optional bounded `tesseract` OCR on scanned/image-only PDF pages and text-dense images/video title cards.
+  - Damaged files are skipped, never fatal. Minified code and one-line JSON are split into sections so results stay precise and searches fast, and RTF text outside ASCII is read correctly.
   - Hardened archive & format parsers: verified ZLIB Adler-32 / GZIP CRC-32, bounded external archive extraction, UTF-8-safe slicing, TypeScript `.ts` code detection (never misclassified as MPEG-TS video), EPUB spine order, and aligned XLSX shared strings.
 - **Custom On-Device Object Detector & Tracker (`AskMe-TinyDet`)**:
   - 113,979-parameter anchor-free FCOS int8 detector (`assets/detector.amw`, 128.6 KB `AMW1`) with SIMD-accelerated inference, active-frame video un-letterboxing, and constant-velocity multi-object tracking.

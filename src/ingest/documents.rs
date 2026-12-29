@@ -750,12 +750,18 @@ fn parse_html_tag_name(raw_tag: &str) -> (bool, String) {
     (closing, name)
 }
 
-/// Extracts readable text from a basic RTF document.
+/// Extracts readable text from an RTF document, including text outside ASCII written as
+/// `\'e9` (bytes in the document's code page) or `\u351` (Unicode).
 pub fn extract_rtf_text(rtf: &str) -> String {
     let mut out = String::new();
     let bytes = rtf.as_bytes();
     let mut i = 0usize;
     let mut skip_group = 0i32;
+    let mut code_page = 1252i32;
+    // `\ucN`: how many fallback characters follow each `\u`, for readers without Unicode.
+    let mut fallback_len = 1i32;
+    let mut skip_chars = 0i32;
+    let mut surrogate: Option<u16> = None;
 
     while i < bytes.len() {
         match bytes[i] {
@@ -763,75 +769,173 @@ pub fn extract_rtf_text(rtf: &str) -> String {
                 if rtf[i..].starts_with("{\\fonttbl")
                     || rtf[i..].starts_with("{\\colortbl")
                     || rtf[i..].starts_with("{\\stylesheet")
+                    || rtf[i..].starts_with("{\\info")
+                    || rtf[i..].starts_with("{\\pict")
                     || rtf[i..].starts_with("{\\*")
                     || skip_group > 0
                 {
                     skip_group += 1;
                 }
+                skip_chars = 0;
                 i += 1;
             }
             b'}' => {
                 if skip_group > 0 {
                     skip_group -= 1;
                 }
+                skip_chars = 0;
                 i += 1;
             }
             b'\\' => {
                 i += 1;
-                if i >= bytes.len() {
+                let Some(&next) = bytes.get(i) else {
                     break;
-                }
-                if bytes[i] == b'\'' && i + 2 < bytes.len() {
-                    if let Ok(hex) = u8::from_str_radix(&rtf[i + 1..i + 3], 16) {
-                        if skip_group == 0 && hex >= 32 {
-                            out.push(hex as char);
+                };
+                if next == b'\'' {
+                    // Damaged files can have anything here, so never slice the text itself.
+                    let hex = match (bytes.get(i + 1), bytes.get(i + 2)) {
+                        (Some(&hi), Some(&lo)) => hex_nibble(hi).zip(hex_nibble(lo)),
+                        _ => None,
+                    };
+                    i += 1;
+                    if let Some((hi, lo)) = hex {
+                        i += 2;
+                        if skip_chars > 0 {
+                            skip_chars -= 1;
+                        } else if skip_group == 0 {
+                            out.extend(decode_code_page((hi << 4) | lo, code_page));
                         }
                     }
-                    i += 3;
-                } else {
+                } else if next.is_ascii_alphabetic() {
                     let start = i;
                     while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
                         i += 1;
                     }
                     let word = &rtf[start..i];
                     // Optional numeric parameter
+                    let num_start = i;
                     if i < bytes.len() && (bytes[i] == b'-' || bytes[i].is_ascii_digit()) {
                         i += 1;
                         while i < bytes.len() && bytes[i].is_ascii_digit() {
                             i += 1;
                         }
                     }
+                    let param = rtf[num_start..i].parse::<i32>().ok();
                     if i < bytes.len() && bytes[i] == b' ' {
                         i += 1;
                     }
-                    if skip_group == 0 && (word == "par" || word == "line") {
-                        out.push('\n');
+                    match (word, param) {
+                        ("ansicpg", Some(cp)) => code_page = cp,
+                        ("uc", Some(n)) => fallback_len = n.clamp(0, 16),
+                        ("u", Some(n)) => {
+                            skip_chars = fallback_len;
+                            // Values above 32767 are written as negative numbers.
+                            let unit = n as u16;
+                            let decoded = match surrogate.take() {
+                                Some(high) => char::decode_utf16([high, unit]).next(),
+                                None if (0xD800..0xDC00).contains(&unit) => {
+                                    surrogate = Some(unit);
+                                    None
+                                }
+                                None => char::decode_utf16([unit]).next(),
+                            };
+                            if skip_group == 0 {
+                                out.extend(decoded.and_then(Result::ok));
+                            }
+                        }
+                        ("par" | "line" | "row" | "sect" | "page", _) if skip_group == 0 => {
+                            out.push('\n')
+                        }
+                        ("tab" | "cell", _) if skip_group == 0 => out.push(' '),
+                        _ => {}
                     }
+                } else {
+                    // Escaped character: `\{`, `\}`, `\\`, `\~` (no-break space), `\_`, ...
+                    if skip_group == 0 {
+                        match next {
+                            b'{' | b'}' | b'\\' => out.push(next as char),
+                            b'~' => out.push(' '),
+                            b'_' => out.push('-'),
+                            b'\r' | b'\n' => out.push('\n'),
+                            _ => {}
+                        }
+                    }
+                    // Step over a whole character, whatever its length.
+                    i += rtf[i..].chars().next().map_or(1, char::len_utf8);
                 }
             }
             b'\r' | b'\n' => i += 1,
-            c => {
-                if skip_group == 0 && c >= 32 {
-                    out.push(c as char);
+            _ => {
+                let ch = rtf[i..].chars().next().unwrap_or(' ');
+                if skip_chars > 0 {
+                    skip_chars -= 1;
+                } else if skip_group == 0 && !ch.is_control() {
+                    out.push(ch);
                 }
-                i += 1;
+                i += ch.len_utf8();
             }
         }
     }
     normalize_whitespace_preserve_lines(&out)
 }
 
+/// Decodes one byte of the Windows code pages common in RTF files.
+fn decode_code_page(byte: u8, code_page: i32) -> Option<char> {
+    const PUNCTUATION: [char; 32] = [
+        '€', ' ', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', ' ', 'Ž', ' ', ' ', '‘',
+        '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', ' ', 'ž', 'Ÿ',
+    ];
+    match (code_page, byte) {
+        (_, 0..=31) => None,
+        (_, 32..=126) => Some(byte as char),
+        (1251, 0xC0..=0xFF) => char::from_u32(0x0410 + (byte - 0xC0) as u32),
+        (1251, 0xA8) => Some('Ё'),
+        (1251, 0xB8) => Some('ё'),
+        (1254, 0xD0) => Some('Ğ'),
+        (1254, 0xDD) => Some('İ'),
+        (1254, 0xDE) => Some('Ş'),
+        (1254, 0xF0) => Some('ğ'),
+        (1254, 0xFD) => Some('ı'),
+        (1254, 0xFE) => Some('ş'),
+        (_, 0x80..=0x9F) => Some(PUNCTUATION[(byte - 0x80) as usize]),
+        _ => Some(byte as char),
+    }
+}
+
+/// Splits `text` into lines with their 1-based numbers, breaking lines that alone exceed
+/// a section (minified code, one-line JSON, exported logs) into section-sized pieces.
+fn numbered_lines(text: &str, max_bytes: usize) -> (Vec<&str>, Vec<usize>) {
+    let (mut pieces, mut numbers) = (Vec::new(), Vec::new());
+    for (idx, mut line) in text.lines().enumerate() {
+        while line.len() > max_bytes * 2 {
+            let window = truncate_utf8(line, max_bytes);
+            // Prefer to break after a separator, so words and values stay whole.
+            let cut = window
+                .rfind([' ', ',', ';', '}', '>', '\t'])
+                .map(|p| p + 1)
+                .filter(|&p| p > max_bytes / 2)
+                .unwrap_or(window.len());
+            pieces.push(&line[..cut]);
+            numbers.push(idx + 1);
+            line = &line[cut..];
+        }
+        pieces.push(line);
+        numbers.push(idx + 1);
+    }
+    (pieces, numbers)
+}
+
 /// Semantically chunks plain text, Markdown, or source code into navigable
 /// sections with exact 1-based line numbers.
 pub fn chunk_plain_text(text: &str, is_code: bool) -> Vec<DocSection> {
-    let lines: Vec<&str> = text.lines().collect();
+    let max_lines = if is_code { 42 } else { 24 };
+    let max_chars = if is_code { 1600 } else { 1100 };
+    let (lines, numbers) = numbered_lines(text, max_chars);
     if lines.is_empty() {
         return Vec::new();
     }
 
     let mut sections = Vec::new();
-    let max_lines = if is_code { 42 } else { 24 };
-    let max_chars = if is_code { 1600 } else { 1100 };
 
     let mut start = 0usize;
     let mut cur_chars = 0usize;
@@ -847,9 +951,11 @@ pub fn chunk_plain_text(text: &str, is_code: bool) -> Vec<DocSection> {
         };
 
         let too_large = (idx - start) >= max_lines || cur_chars >= max_chars;
+        let continues_line = idx > start && numbers[idx] == numbers[idx - 1];
 
-        if (is_boundary || too_large) && idx > start {
-            push_text_chunk(&lines[start..idx], start + 1, idx, is_code, &current_heading, &mut sections);
+        if (is_boundary || too_large || continues_line) && idx > start {
+            let (first, last) = (numbers[start], numbers[idx - 1]);
+            push_text_chunk(&lines[start..idx], first, last, is_code, &current_heading, &mut sections);
             start = idx;
             cur_chars = 0;
         }
@@ -866,8 +972,8 @@ pub fn chunk_plain_text(text: &str, is_code: bool) -> Vec<DocSection> {
     if start < lines.len() {
         push_text_chunk(
             &lines[start..],
-            start + 1,
-            lines.len(),
+            numbers[start],
+            numbers[numbers.len() - 1],
             is_code,
             &current_heading,
             &mut sections,
@@ -1013,6 +1119,8 @@ fn iter_xml_elements<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     let close_pat = format!("</{tag}>");
     let mut out = Vec::new();
     let mut pos = 0usize;
+    // Once no closing tag is left, later elements need not search the rest again.
+    let mut has_close = true;
     while let Some(open_start) = find_tag_open(xml, tag, pos) {
         let Some(gt_rel) = xml[open_start..].find('>') else {
             break;
@@ -1024,11 +1132,13 @@ fn iter_xml_elements<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
             pos = gt_pos + 1;
             continue;
         }
-        if let Some(close_rel) = xml[gt_pos + 1..].find(&close_pat) {
+        let close = has_close.then(|| xml[gt_pos + 1..].find(&close_pat)).flatten();
+        if let Some(close_rel) = close {
             let elem_end = gt_pos + 1 + close_rel + close_pat.len();
             out.push(&xml[open_start..elem_end]);
             pos = elem_end;
         } else {
+            has_close = false;
             pos = gt_pos + 1;
         }
     }
@@ -1150,7 +1260,8 @@ fn decode_xml_entities(s: &str) -> String {
     let mut chars = s.char_indices().peekable();
     while let Some((idx, ch)) = chars.next() {
         if ch == '&' {
-            if let Some(semi) = s[idx..].find(';') {
+            // No entity is longer than this; a stray `&` must not scan the whole document.
+            if let Some(semi) = s.as_bytes()[idx..].iter().take(12).position(|&b| b == b';') {
                 let ent = &s[idx + 1..idx + semi];
                 let decoded = match ent {
                     "amp" => Some('&'),
@@ -1515,14 +1626,16 @@ fn extract_markdown_local_visuals(path: &Path, bytes: &[u8]) -> Vec<DocumentVisu
             break;
         }
         let alt_start = pos + bang + 2;
-        let Some(alt_end_rel) = md[alt_start..].find("](") else {
+        // Bounded, so text full of unfinished `![` is not scanned over and over.
+        let Some(alt_end_rel) = truncate_utf8(&md[alt_start..], 1024).find("](") else {
             pos = alt_start;
             continue;
         };
         let alt_end = alt_start + alt_end_rel;
         let url_start = alt_end + 2;
-        let Some(url_end_rel) = md[url_start..].find(')') else {
-            break;
+        let Some(url_end_rel) = truncate_utf8(&md[url_start..], 4096).find(')') else {
+            pos = url_start;
+            continue;
         };
         let alt = md[alt_start..alt_end].trim();
         let raw_url = md[url_start..url_start + url_end_rel]

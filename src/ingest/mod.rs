@@ -313,7 +313,23 @@ pub fn ingest_paths_parallel(
 }
 
 /// Ingests one concrete file on disk (expanding archives into virtual member files).
+///
+/// Files come from anywhere and can be damaged in ways no parser expects. A bug
+/// triggered by one of them costs that file, never the app or the files next to it.
 pub fn ingest_single_path(path: &Path, encoder: &AskMeEncoder) -> Vec<IngestedFile> {
+    contain_panics(path, || read_single_path(path, encoder))
+}
+
+fn contain_panics(path: &Path, read: impl FnOnce() -> Vec<IngestedFile>) -> Vec<IngestedFile> {
+    // Safe to continue afterwards: the encoder is read-only, and temporary files are
+    // removed by their guards while unwinding.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|_| {
+        eprintln!("[AskMe] Skipped {}: it could not be read", path.display());
+        Vec::new()
+    })
+}
+
+fn read_single_path(path: &Path, encoder: &AskMeEncoder) -> Vec<IngestedFile> {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(_) => return Vec::new(),
@@ -1088,4 +1104,14 @@ fn extract_printable_strings(bytes: &[u8]) -> String {
         out.push_str(&run);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_parser_bug_costs_one_file_not_the_app() {
+        assert!(contain_panics(Path::new("bad.rtf"), || panic!("parser bug")).is_empty());
+    }
 }
