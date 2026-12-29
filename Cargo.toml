@@ -24,5 +24,7 @@ path = "src/main.rs"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# Unwinding lets `ingest_single_path` skip a file that trips a parser bug instead of
+# taking the whole app down with it.
+panic = "unwind"
 strip = "symbols"
