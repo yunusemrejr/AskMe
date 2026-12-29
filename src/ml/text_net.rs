@@ -3,8 +3,8 @@
 //! paired with exact sentence/line span localization for GUI highlighting.
 
 use crate::ml::concepts::{
-    decompose_query_facets, is_stopword, lookup_concept, stem, text_to_perceptual, tokenize,
-    QueryFacet,
+    decompose_query_facets, fold_text, is_combining_mark, is_stopword, is_unspaced_script,
+    lookup_concept, stem, text_to_perceptual, tokenize, QueryFacet,
 };
 use crate::ml::projection::{assemble_embedding, CrossModalAligner};
 use crate::ml::tensor::{
@@ -96,6 +96,21 @@ impl TextHDNet {
                     for win in bytes[..limit].windows(4) {
                         let (idx, sign) = hash_project(fnv1a_64(win), 9, STRUCTURAL_DIM);
                         hd[idx] += sign * 0.22;
+                    }
+                }
+            } else if !is_stopword(tok) && !tok.is_ascii() {
+                // Same subword resilience for Cyrillic, Greek, Arabic, Hangul, ...
+                let bounds: Vec<usize> = tok
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(tok.len()))
+                    .take(21)
+                    .collect();
+                for (n, salt, w) in [(3usize, 7u64, 0.28f32), (4, 9, 0.22)] {
+                    for win in bounds.windows(n + 1) {
+                        let gram = &tok.as_bytes()[win[0]..win[n]];
+                        let (idx, sign) = hash_project(fnv1a_64(gram), salt, STRUCTURAL_DIM);
+                        hd[idx] += sign * w;
                     }
                 }
             }
@@ -200,7 +215,25 @@ pub fn localize_text_match(text: &str, facets: &[QueryFacet]) -> TextSpanMatch {
         let mut unit_score = 0.0f32;
 
         for (w_start, w_end, word) in scan_words_with_offsets(slice) {
-            let lower = word.to_ascii_lowercase();
+            // Unspaced scripts have no word boundaries: highlight just the matched characters.
+            if word.chars().next().is_some_and(is_unspaced_script) {
+                let mut hit_weight = 0.0f32;
+                for (fi, facet) in facets.iter().enumerate() {
+                    if facet.negated || facet.term.is_empty() {
+                        continue;
+                    }
+                    for (off, m) in word.match_indices(&facet.term) {
+                        hit_weight = hit_weight.max(facet.weight);
+                        matched_facets[fi] = true;
+                        let s = u_start + w_start + off;
+                        all_term_spans.push((s, s + m.len()));
+                    }
+                }
+                unit_score += hit_weight;
+                continue;
+            }
+
+            let lower = fold_text(word);
             let w_stem = stem(&lower);
             let w_concept = lookup_concept(&lower);
             let mut hit_weight = 0.0f32;
@@ -297,15 +330,25 @@ fn split_units_with_offsets(text: &str) -> Vec<(usize, usize)> {
     units
 }
 
-/// Iterates alphanumeric tokens with exact byte offsets inside `s`.
+/// Iterates alphanumeric tokens with exact byte offsets inside `s`, breaking where
+/// spaced and unspaced scripts meet (`"iPhone用"`) and keeping combining marks attached.
 fn scan_words_with_offsets(s: &str) -> Vec<(usize, usize, &str)> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
+    let mut unspaced = false;
     for (idx, ch) in s.char_indices() {
         if ch.is_alphanumeric() {
+            let ch_unspaced = is_unspaced_script(ch);
+            if let Some(st) = start.filter(|_| ch_unspaced != unspaced) {
+                out.push((st, idx, &s[st..idx]));
+                start = None;
+            }
+            unspaced = ch_unspaced;
             if start.is_none() {
                 start = Some(idx);
             }
+        } else if start.is_some() && is_combining_mark(ch) {
+            continue;
         } else if let Some(st) = start.take() {
             out.push((st, idx, &s[st..idx]));
         }
