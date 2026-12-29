@@ -5,6 +5,7 @@
 
 pub mod ann;
 pub mod store;
+pub mod sync;
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -180,6 +181,8 @@ pub struct AskMeIndex {
     ppmi_neighbors: HashMap<String, Vec<(String, f32)>>,
     /// Mean embedding vector for isotropic All-but-the-Top centering.
     mean_vec: [f32; EMBED_DIM],
+    /// Folders the user added and files they removed, so a sync knows where to look.
+    pub catalog: sync::Catalog,
 }
 
 impl Default for AskMeIndex {
@@ -206,6 +209,7 @@ impl AskMeIndex {
             hnsw: HnswIndex::new(),
             ppmi_neighbors: HashMap::new(),
             mean_vec: [0.0; EMBED_DIM],
+            catalog: sync::Catalog::default(),
         }
     }
 
@@ -229,6 +233,7 @@ impl AskMeIndex {
         self.hnsw.clear();
         self.ppmi_neighbors.clear();
         self.mean_vec = [0.0; EMBED_DIM];
+        self.catalog = sync::Catalog::default();
     }
 
     /// Returns total indexed files and chunks.
@@ -247,6 +252,12 @@ impl AskMeIndex {
         if ingested.is_empty() {
             return;
         }
+        self.insert_files(ingested);
+        self.rebuild_online_stats();
+    }
+
+    /// Inserts or replaces ingested files without rebuilding the search tables.
+    fn insert_files(&mut self, ingested: Vec<IngestedFile>) {
         let incoming_keys: HashSet<(String, Option<String>)> = ingested
             .iter()
             .map(|f| (f.source_path.clone(), f.archive_member.clone()))
@@ -297,8 +308,6 @@ impl AskMeIndex {
                 self.push_chunk(file_id, modality, ch, regions, visual_ref, &file_name_tokens);
             }
         }
-
-        self.rebuild_online_stats();
     }
 
     fn push_chunk(

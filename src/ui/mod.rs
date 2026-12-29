@@ -24,12 +24,12 @@ use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use crate::index::store::{default_index_path, load_index, save_index};
 use crate::index::{AskMeIndex, SearchMatch};
+use crate::index::sync::{Catalog, SyncReport};
 use crate::ingest::media::decode_image_preview;
-use crate::ingest::{format_timestamp, ingest_paths_parallel, IngestProgress, IngestedFile};
+use crate::ingest::{format_timestamp, IngestProgress};
 use crate::media::{
     load_document_visual_bgra, load_still_frame_bgra_exact, BgraFrame, MediaPlayer,
 };
@@ -74,10 +74,40 @@ pub struct GuiOptions {
     pub start_muted: bool,
 }
 
-/// Completed background ingestion payload drained safely on the GTK main thread.
+/// The index as the window uses it: shared with the worker thread, so a job can start
+/// from its content without blocking the window. Changing it copies only while shared.
+struct SharedIndex(Arc<AskMeIndex>);
+
+impl std::ops::Deref for SharedIndex {
+    type Target = AskMeIndex;
+    fn deref(&self) -> &AskMeIndex {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedIndex {
+    fn deref_mut(&mut self) -> &mut AskMeIndex {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+/// A change to the index. Jobs run one at a time on a worker thread.
+enum IndexJob {
+    /// Add files and folders.
+    Add(Vec<PathBuf>),
+    /// Look for new, changed, and deleted files in everything added earlier.
+    Sync,
+    /// Take one file out of the index.
+    Remove(PathBuf),
+}
+
+/// Outcome of an [`IndexJob`], drained safely on the GTK main thread.
 struct IngestDone {
-    files: Vec<IngestedFile>,
-    elapsed_ms: u128,
+    /// The ready-to-search index, or `None` if nothing changed.
+    index: Option<AskMeIndex>,
+    catalog: Catalog,
+    report: SyncReport,
+    save_error: Option<String>,
 }
 
 /// Kind of asynchronous preview decode request.
@@ -113,7 +143,7 @@ extern "C" fn drop_row_glyph_data(data: gpointer, _closure: gpointer) {
 /// All live GUI state owned exclusively on the GTK main thread.
 struct AppState {
     encoder: Arc<AskMeEncoder>,
-    index: AskMeIndex,
+    index: SharedIndex,
     index_path: PathBuf,
     matches: Vec<SearchMatch>,
     selected_idx: Option<usize>,
@@ -152,6 +182,9 @@ struct AppState {
     ingesting: bool,
     ingest_progress: Option<Arc<IngestProgress>>,
     ingest_done: Arc<Mutex<Option<IngestDone>>>,
+    job_queue: VecDeque<IndexJob>,
+    /// Number of files that changed on disk since the last sync, once checked.
+    pending_changes: Arc<Mutex<Option<usize>>>,
     pending_initial_query: Option<String>,
     pending_initial_select: Option<usize>,
 
@@ -161,6 +194,8 @@ struct AppState {
     counter_lbl: *mut GtkWidget,
     add_files_btn: *mut GtkWidget,
     clear_btn: *mut GtkWidget,
+    sync_btn: *mut GtkWidget,
+    remove_btn: *mut GtkWidget,
     theme_btn: *mut GtkWidget,
     search_bar: *mut GtkWidget,
     search_entry: *mut GtkWidget,
@@ -205,6 +240,8 @@ const FILTER_DEFS: [Option<Modality>; 6] = [
     Some(Modality::Audio),
     Some(Modality::Video),
 ];
+
+const SYNC_TOOLTIP: &str = "Read new and changed files in your folders, and drop deleted ones (F5)";
 
 /// Launches AskMe's native Linux GTK 3 Optical Pinpoint Bench application.
 pub fn run_gui(opts: GuiOptions) {
@@ -289,6 +326,10 @@ pub fn run_gui(opts: GuiOptions) {
         )
     };
 
+    let sync_btn = unsafe { gtk_button_new_with_label(cstr("Sync").as_ptr()) };
+    add_class(sync_btn, "askme-btn");
+    unsafe { gtk_widget_set_tooltip_text(sync_btn, cstr(SYNC_TOOLTIP).as_ptr()) };
+
     let clear_btn = unsafe { gtk_button_new_with_label(cstr("Clear").as_ptr()) };
     add_class(clear_btn, "askme-btn-danger");
 
@@ -306,6 +347,7 @@ pub fn run_gui(opts: GuiOptions) {
         gtk_box_pack_start(topbar as *mut GtkBox, counter_lbl, FALSE, FALSE, 6);
         gtk_box_pack_end(topbar as *mut GtkBox, theme_btn, FALSE, FALSE, 0);
         gtk_box_pack_end(topbar as *mut GtkBox, clear_btn, FALSE, FALSE, 0);
+        gtk_box_pack_end(topbar as *mut GtkBox, sync_btn, FALSE, FALSE, 0);
         gtk_box_pack_end(topbar as *mut GtkBox, add_folder_btn, FALSE, FALSE, 0);
         gtk_box_pack_end(topbar as *mut GtkBox, add_files_btn, FALSE, FALSE, 0);
         gtk_box_pack_start(root as *mut GtkBox, topbar, FALSE, FALSE, 0);
@@ -436,6 +478,14 @@ pub fn run_gui(opts: GuiOptions) {
     add_class(next_hit_btn, "askme-btn-stepper");
     let open_ext_btn = unsafe { gtk_button_new_with_label(cstr("Open").as_ptr()) };
     add_class(open_ext_btn, "askme-btn");
+    let remove_btn = unsafe { gtk_button_new_with_label(cstr("Remove").as_ptr()) };
+    add_class(remove_btn, "askme-btn-ghost");
+    unsafe {
+        gtk_widget_set_tooltip_text(
+            remove_btn,
+            cstr("Take this file out of AskMe. The file itself is not touched.").as_ptr(),
+        )
+    };
 
     unsafe {
         gtk_widget_set_valign(insp_actions, GTK_ALIGN_CENTER);
@@ -446,6 +496,7 @@ pub fn run_gui(opts: GuiOptions) {
         gtk_box_pack_start(insp_actions as *mut GtkBox, doc_toggle_btn, FALSE, FALSE, 0);
         gtk_box_pack_start(insp_actions as *mut GtkBox, hit_nav_box, FALSE, FALSE, 0);
         gtk_box_pack_start(insp_actions as *mut GtkBox, open_ext_btn, FALSE, FALSE, 0);
+        gtk_box_pack_start(insp_actions as *mut GtkBox, remove_btn, FALSE, FALSE, 0);
         gtk_box_pack_end(insp_head as *mut GtkBox, insp_actions, FALSE, FALSE, 0);
         gtk_box_pack_start(right_box as *mut GtkBox, insp_head, FALSE, FALSE, 0);
     }
@@ -610,7 +661,7 @@ pub fn run_gui(opts: GuiOptions) {
 
     let state = Box::new(AppState {
         encoder,
-        index,
+        index: SharedIndex(Arc::new(index)),
         index_path,
         matches: Vec::new(),
         selected_idx: None,
@@ -641,6 +692,8 @@ pub fn run_gui(opts: GuiOptions) {
         ingesting: false,
         ingest_progress: None,
         ingest_done: Arc::new(Mutex::new(None)),
+        job_queue: VecDeque::new(),
+        pending_changes: Arc::new(Mutex::new(None)),
         pending_initial_query: opts.initial_query.clone(),
         pending_initial_select: opts.initial_select,
         window,
@@ -648,6 +701,8 @@ pub fn run_gui(opts: GuiOptions) {
         counter_lbl,
         add_files_btn,
         clear_btn,
+        sync_btn,
+        remove_btn,
         theme_btn,
         search_bar,
         search_entry,
@@ -708,6 +763,8 @@ pub fn run_gui(opts: GuiOptions) {
     connect_signal(add_files_btn as gpointer, "clicked", on_add_files as gpointer, state_ptr as gpointer);
     connect_signal(add_folder_btn as gpointer, "clicked", on_add_folder as gpointer, state_ptr as gpointer);
     connect_signal(clear_btn as gpointer, "clicked", on_clear as gpointer, state_ptr as gpointer);
+    connect_signal(sync_btn as gpointer, "clicked", on_sync as gpointer, state_ptr as gpointer);
+    connect_signal(remove_btn as gpointer, "clicked", on_remove as gpointer, state_ptr as gpointer);
     connect_signal(theme_btn as gpointer, "clicked", on_toggle_theme as gpointer, state_ptr as gpointer);
     connect_signal(doc_toggle_btn as gpointer, "clicked", on_toggle_doc_view as gpointer, state_ptr as gpointer);
     connect_signal(prev_hit_btn as gpointer, "clicked", on_prev_hit as gpointer, state_ptr as gpointer);
@@ -754,6 +811,7 @@ pub fn run_gui(opts: GuiOptions) {
         gtk_widget_hide(media_bar);
         gtk_widget_hide(hit_nav_box);
         gtk_widget_hide(doc_toggle_btn);
+        gtk_widget_hide(remove_btn);
         let st = &mut *state_ptr;
         st.refresh_corpus_view();
         if !opts.initial_paths.is_empty() {
@@ -767,6 +825,7 @@ pub fn run_gui(opts: GuiOptions) {
                 st.sync_initial_preview = false;
             }
         }
+        st.check_for_changes();
         st.timeout_id = g_timeout_add(33, on_tick, state_ptr as gpointer);
         gtk_main();
 
@@ -1122,7 +1181,15 @@ impl AppState {
     }
 
     fn start_ingestion(&mut self, paths: Vec<PathBuf>) {
-        if paths.is_empty() || self.ingesting {
+        if !paths.is_empty() {
+            self.start_job(IndexJob::Add(paths));
+        }
+    }
+
+    /// Runs `job` on a worker thread, or queues it while another one is running.
+    fn start_job(&mut self, job: IndexJob) {
+        if self.ingesting {
+            self.job_queue.push_back(job);
             return;
         }
         self.ingesting = true;
@@ -1130,27 +1197,102 @@ impl AppState {
         self.ingest_progress = Some(Arc::clone(&progress));
         let done_slot = Arc::clone(&self.ingest_done);
         let encoder = Arc::clone(&self.encoder);
-        self.set_status("Scanning and encoding dropped inputs…");
+        let current = Arc::clone(&self.index.0);
+        let index_path = self.index_path.clone();
+        self.set_status("Looking for new and changed files…");
+        self.update_sync_button();
 
         std::thread::spawn(move || {
-            let t0 = Instant::now();
-            let files = ingest_paths_parallel(&paths, &encoder, Some(progress));
-            let elapsed_ms = t0.elapsed().as_millis();
+            let mut index = current.clone_content();
+            drop(current);
+            let checkpoint = Some(index_path.as_path());
+            let report = match job {
+                IndexJob::Add(paths) => {
+                    index.sync(Some(&paths), false, &encoder, Some(&progress), checkpoint)
+                }
+                IndexJob::Sync => index.sync(None, false, &encoder, Some(&progress), checkpoint),
+                IndexJob::Remove(path) => SyncReport {
+                    removed: index.remove_path(&path),
+                    ..Default::default()
+                },
+            };
+            let save_error = save_index(&index, &index_path).err();
+            let catalog = index.catalog.clone();
             if let Ok(mut guard) = done_slot.lock() {
-                *guard = Some(IngestDone { files, elapsed_ms });
+                *guard = Some(IngestDone {
+                    index: report.changed().then_some(index),
+                    catalog,
+                    report,
+                    save_error,
+                });
             }
         });
+    }
+
+    /// Finishes the file being read, keeps what was read so far, and skips the rest.
+    fn stop_job(&mut self) {
+        self.job_queue.clear();
+        if let Some(ref progress) = self.ingest_progress {
+            progress.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts changed files in the background, so the Sync button can say so.
+    fn check_for_changes(&self) {
+        let sources = self.index.snapshot_sources();
+        let slot = Arc::clone(&self.pending_changes);
+        std::thread::spawn(move || {
+            let pending = sources.plan(&sources.everything(), false).pending();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(pending);
+            }
+        });
+    }
+
+    fn update_sync_button(&self) {
+        let pending = self.pending_changes.lock().ok().and_then(|g| *g).unwrap_or(0);
+        let (label, tooltip) = if self.ingesting {
+            ("Stop".to_string(), "Keep what was read so far and stop")
+        } else if pending > 0 {
+            (format!("Sync ({pending})"), SYNC_TOOLTIP)
+        } else {
+            ("Sync".to_string(), SYNC_TOOLTIP)
+        };
+        unsafe {
+            gtk_button_set_label(self.sync_btn as *mut GtkButton, cstr(&label).as_ptr());
+            gtk_widget_set_tooltip_text(self.sync_btn, cstr(tooltip).as_ptr());
+            if self.ingesting || !self.index.files.is_empty() || !self.index.catalog.roots.is_empty() {
+                gtk_widget_show(self.sync_btn);
+            } else {
+                gtk_widget_hide(self.sync_btn);
+            }
+            // Clearing now would be undone when the running job finishes.
+            let idle = if self.ingesting { FALSE } else { TRUE };
+            gtk_widget_set_sensitive(self.clear_btn, idle);
+        }
     }
 
     fn finish_ingestion(&mut self, done: IngestDone) {
         self.ingesting = false;
         self.ingest_progress = None;
-        self.index.upsert_files(done.files);
-        let _ = save_index(&self.index, &self.index_path);
-        let _ = done.elapsed_ms;
-        self.search_pulse_until = self.tick + 24;
-        self.refresh_corpus_view();
-        self.set_status("");
+        if let Ok(mut pending) = self.pending_changes.lock() {
+            *pending = None;
+        }
+        if let Some(index) = done.index {
+            self.index = SharedIndex(Arc::new(index));
+            self.search_pulse_until = self.tick + 24;
+            self.refresh_corpus_view();
+        } else {
+            self.index.catalog = done.catalog;
+        }
+        self.update_sync_button();
+        self.set_status(&match done.save_error {
+            Some(e) => format!("Not saved, so these changes last until you close AskMe: {e}"),
+            None => done.report.summary(),
+        });
+        if let Some(next) = self.job_queue.pop_front() {
+            self.start_job(next);
+        }
 
         if let Some(q) = self.pending_initial_query.take() {
             let cq = cstr(&q);
@@ -1215,6 +1357,7 @@ impl AppState {
     }
 
     fn refresh_corpus_view(&mut self) {
+        self.update_sync_button();
         let (nf, _nc) = self.index.counts();
         let file_word = if nf == 1 { "file" } else { "files" };
         let c_txt = cstr(&format!("{nf} {file_word}"));
@@ -1243,6 +1386,7 @@ impl AppState {
                 gtk_widget_hide(self.counter_lbl);
                 gtk_widget_hide(self.filter_row);
                 gtk_widget_hide(self.clear_btn);
+                gtk_widget_hide(self.remove_btn);
                 gtk_stack_set_visible_child_name(
                     self.main_stack as *mut GtkStack,
                     cstr("drop").as_ptr(),
@@ -1513,6 +1657,7 @@ impl AppState {
                 gtk_widget_hide(self.media_bar);
                 gtk_widget_hide(self.hit_nav_box);
                 gtk_widget_hide(self.doc_toggle_btn);
+                gtk_widget_hide(self.remove_btn);
                 gtk_widget_queue_draw(self.visual_canvas);
             }
             self.update_shortcut_hint();
@@ -1726,6 +1871,7 @@ impl AppState {
             }
         }
 
+        unsafe { gtk_widget_show(self.remove_btn) };
         let has_doc_visual = m.modality == Modality::Document && hit.visual_ref.is_some();
         let has_doc_text = !hit.full_text.trim().is_empty();
         unsafe {
@@ -2051,9 +2197,22 @@ extern "C" fn on_tick(data: gpointer) -> gboolean {
         } else if st.ingesting {
             if let Some(ref prog) = st.ingest_progress {
                 let d = prog.done_files.load(Ordering::Relaxed);
-                let tot = prog.total_files.load(Ordering::Relaxed).max(1);
-                st.set_status(&format!("Indexing {d}/{tot}..."));
+                let tot = prog.total_files.load(Ordering::Relaxed);
+                let queued = match st.job_queue.len() {
+                    0 => String::new(),
+                    n => format!(" · {n} more queued"),
+                };
+                if prog.cancel.load(Ordering::Relaxed) && d < tot {
+                    st.set_status("Stopping after the current file…");
+                } else if d < tot {
+                    let name = prog.current_label.lock().map(|g| g.clone()).unwrap_or_default();
+                    st.set_status(&format!("Indexing {d}/{tot} · {name}{queued}"));
+                } else if tot > 0 {
+                    st.set_status(&format!("Preparing search…{queued}"));
+                }
             }
+        } else if st.tick & 15 == 0 {
+            st.update_sync_button();
         }
 
         gtk_widget_queue_draw(st.mascot_canvas);
@@ -2443,6 +2602,26 @@ extern "C" fn on_add_folder(_btn: *mut GtkWidget, data: gpointer) {
     }
 }
 
+extern "C" fn on_sync(_btn: *mut GtkWidget, data: gpointer) {
+    unsafe {
+        let st = &mut *(data as *mut AppState);
+        if st.ingesting {
+            st.stop_job();
+        } else {
+            st.start_job(IndexJob::Sync);
+        }
+    }
+}
+
+extern "C" fn on_remove(_btn: *mut GtkWidget, data: gpointer) {
+    unsafe {
+        let st = &mut *(data as *mut AppState);
+        if let Some(path) = st.current_selected_match().map(|m| PathBuf::from(&m.source_path)) {
+            st.start_job(IndexJob::Remove(path));
+        }
+    }
+}
+
 extern "C" fn on_clear(_btn: *mut GtkWidget, data: gpointer) {
     unsafe {
         let st = &mut *(data as *mut AppState);
@@ -2578,6 +2757,10 @@ extern "C" fn on_key_press(_w: *mut GtkWidget, ev: gpointer, data: gpointer) -> 
         if ctrl && keyval == GDK_KEY_O {
             let paths = open_native_chooser(st.window as *mut GtkWindow, shift);
             st.start_ingestion(paths);
+            return TRUE;
+        }
+        if keyval == GDK_KEY_F5 && !st.ingesting {
+            st.start_job(IndexJob::Sync);
             return TRUE;
         }
         if ctrl && keyval == GDK_KEY_Q {

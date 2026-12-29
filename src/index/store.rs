@@ -9,6 +9,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::index::sync::{Catalog, Stamp, INGEST_VERSION};
 use crate::index::{AskMeIndex, FileEntry, IndexedChunk};
 use crate::ml::patch_net::PATCH_ATTRS;
 use crate::ml::regions::VisualRegion;
@@ -22,6 +23,9 @@ const AKM2_MAGIC: &[u8; 4] = b"AKM2";
 const AKM2_VERSION: u32 = 2;
 const LEGACY_MAGIC: &[u8; 4] = b"AKM1";
 const LEGACY_VERSION: u32 = 1;
+/// Optional section after the last chunk. Versions that predate it stop reading before it.
+const CATALOG_MAGIC: &[u8; 4] = b"CATL";
+const MAX_CATALOG_PATHS: usize = 1_000_000;
 
 const MAX_FILES: usize = 1_000_000;
 const MAX_CHUNKS: usize = 5_000_000;
@@ -149,6 +153,7 @@ pub fn save_index(index: &AskMeIndex, path: &Path) -> Result<(), String> {
                 write_str(&mut w, &reg.label)?;
             }
         }
+        write_catalog(&mut w, &index.catalog)?;
         w.flush().map_err(io_err)?;
     }
     fs::rename(&tmp, path).map_err(|e| format!("atomic index rename failed: {e}"))?;
@@ -358,7 +363,78 @@ pub fn load_index(path: &Path) -> Result<AskMeIndex, String> {
     }
 
     index.rebuild_online_stats();
+    match read_catalog(&mut r)? {
+        Some((INGEST_VERSION, catalog)) => index.catalog = catalog,
+        older => {
+            // Read by an older version: an unknown time makes the next sync read it again.
+            index.files.iter_mut().for_each(|f| f.mtime = 0);
+            index.catalog = older.map(|(_, c)| c).unwrap_or_default();
+            index.catalog.unreadable.clear();
+        }
+    }
     Ok(index)
+}
+
+fn write_catalog<W: Write>(w: &mut W, catalog: &Catalog) -> Result<(), String> {
+    w.write_all(CATALOG_MAGIC).map_err(io_err)?;
+    write_u32(w, INGEST_VERSION)?;
+    // Paths that are not UTF-8 cannot be stored exactly, so they are left out.
+    for list in [&catalog.roots, &catalog.excluded] {
+        let paths: Vec<&str> = list.iter().filter_map(|p| p.to_str()).collect();
+        write_u32(w, paths.len() as u32)?;
+        for p in paths {
+            write_str(w, p)?;
+        }
+    }
+    let unreadable: Vec<(&str, &Stamp)> = catalog
+        .unreadable
+        .iter()
+        .filter_map(|(p, s)| Some((p.to_str()?, s)))
+        .collect();
+    write_u32(w, catalog.tools)?;
+    write_u32(w, unreadable.len() as u32)?;
+    for (p, s) in unreadable {
+        write_str(w, p)?;
+        write_u64(w, s.mtime)?;
+        write_u64(w, s.size)?;
+    }
+    Ok(())
+}
+
+/// Reads the catalog and the version that wrote it; `None` if the file has none.
+fn read_catalog<R: Read>(r: &mut R) -> Result<Option<(u32, Catalog)>, String> {
+    let mut magic = Vec::new();
+    r.take(4).read_to_end(&mut magic).map_err(io_err)?;
+    if magic.is_empty() {
+        return Ok(None);
+    }
+    if magic != CATALOG_MAGIC {
+        return Err("unexpected data after the last section".into());
+    }
+    fn read_count<R: Read>(r: &mut R) -> Result<usize, String> {
+        let n = read_u32(r)? as usize;
+        if n > MAX_CATALOG_PATHS {
+            return Err(format!("catalog lists {n} paths, over the safety cap"));
+        }
+        Ok(n)
+    }
+    let version = read_u32(r)?;
+    let mut catalog = Catalog::default();
+    for list in [&mut catalog.roots, &mut catalog.excluded] {
+        for _ in 0..read_count(r)? {
+            list.push(PathBuf::from(read_str(r)?));
+        }
+    }
+    catalog.tools = read_u32(r)?;
+    for _ in 0..read_count(r)? {
+        let path = PathBuf::from(read_str(r)?);
+        let stamp = Stamp {
+            mtime: read_u64(r)?,
+            size: read_u64(r)?,
+        };
+        catalog.unreadable.insert(path, stamp);
+    }
+    Ok(Some((version, catalog)))
 }
 
 fn io_err(e: std::io::Error) -> String {
