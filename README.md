@@ -23,6 +23,7 @@ Drag and drop files, recursive folders, archives, PDFs, Office decks, source cod
 - **Optical Pinpoint Bench GTK 3 GUI**:
   - Crisp **Studio Light** (default) and **Studio Dark** (`Dark`/`Light` toggle or `D`) themes with WCAG >= 4.5:1 contrast, clean action hierarchy, and zero third-party UI crates.
   - **Flat Clickable Multi-Match Stream**: Cropped visual thumbnails for images, document visuals, and video hit frames, spatial region badges (`Top-Left`, `Bottom-Right`, `00:06`, `Slide Img`), and live Sieve-Filter modality counts.
+  - **Stays Responsive**: search waits for a short pause in typing and thumbnails are decoded in the background, so the window never blocks on videos. Files inside archives preview, play, and open like any other.
   - **Precision Spatial & Temporal Inspector**: Vermilion corner-bracket pinpoint overlays, **2× Optical Loupe Zoom** inset for small visual targets, multi-match clickable pin timeline scrubber with timestamps, `24px` clickable Document Match Minimap, and synchronous/cached + generation-tagged async previews.
   - Attribution footer: `a project by yunusemrevurgun.com, part of his Penguin Apps collection`.
 

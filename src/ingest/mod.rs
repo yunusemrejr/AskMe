@@ -18,9 +18,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
-use crate::ingest::archive::{
-    extract_external_archive, extract_single_gz, extract_tar, extract_tar_gz, extract_zip,
-};
+use crate::ingest::archive::extract_archive;
 use crate::ingest::documents::{
     chunk_plain_text, extract_document_visuals_and_ocr, extract_docx, extract_epub,
     extract_html_text, extract_odf, extract_pdf, extract_pptx, extract_rtf_text, extract_xlsx,
@@ -335,21 +333,7 @@ pub fn ingest_single_path(path: &Path, encoder: &AskMeEncoder) -> Vec<IngestedFi
 
     // Check archive containers first (note: .docx/.pptx/.xlsx/.odt/.epub are documents, not generic zips!)
     if is_generic_archive(&lower) {
-        let extracted = if lower.ends_with(".zip") {
-            std::fs::read(path).ok().and_then(|b| extract_zip(&b).ok())
-        } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-            std::fs::read(path).ok().and_then(|b| extract_tar_gz(&b).ok())
-        } else if lower.ends_with(".tar") {
-            std::fs::read(path).ok().and_then(|b| extract_tar(&b).ok())
-        } else if lower.ends_with(".gz") {
-            std::fs::read(path)
-                .ok()
-                .and_then(|b| extract_single_gz(path, &b).ok())
-        } else {
-            extract_external_archive(path).ok()
-        };
-
-        if let Some(entries) = extracted {
+        if let Some(entries) = extract_archive(path) {
             let mut out = Vec::new();
             for entry in entries {
                 let display = format!("{base_name} › {}", entry.name);

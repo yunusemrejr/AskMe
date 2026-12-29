@@ -10,6 +10,11 @@
    - Image decoders enforce `MAX_IMG_DIM = 16384` and `MAX_IMG_PIXELS = 33_554_432`; PDF visual rendering caps at 16 pages (`pdftoppm -r 100`) and bounded OCR (`tesseract`, <= 4 s/page, <= 8 pages/PDF, <= 4 title cards/video).
    - Video keyframes are motion-gated (`MAX_KEYFRAMES = 900`), un-letterboxed back to exact source aspect (`unletterbox_video_frame`) before detection, region proposal, color estimation, OCR, and visual encoding.
 
+## Previews
+
+- **Row Thumbnails**: Two workers per search decode thumbnails for the first 60 rows, stop as soon as a newer search starts (`thumb_gen`), and hand results to the 30 Hz tick, which keeps up to 512 of them.
+- **Archive Members (`src/media/members.rs`)**: Members are unpacked on demand into a private per-process folder under `$XDG_RUNTIME_DIR`, keeping at most 8, and removed on exit.
+
 ## Module Map
 
 | Module | Responsibility |

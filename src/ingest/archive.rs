@@ -258,6 +258,23 @@ pub fn extract_single_gz(path: &Path, bytes: &[u8]) -> Result<Vec<ArchiveEntry>,
     Ok(vec![ArchiveEntry { name: stem, data }])
 }
 
+/// Extracts any supported archive, choosing the extractor by file extension.
+pub fn extract_archive(path: &Path) -> Option<Vec<ArchiveEntry>> {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    let read = || std::fs::read(path).ok();
+    if lower.ends_with(".zip") {
+        extract_zip(&read()?).ok()
+    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        extract_tar_gz(&read()?).ok()
+    } else if lower.ends_with(".tar") {
+        extract_tar(&read()?).ok()
+    } else if lower.ends_with(".gz") {
+        extract_single_gz(path, &read()?).ok()
+    } else {
+        extract_external_archive(path).ok()
+    }
+}
+
 /// Safe bounded extraction for exotic archives (`.7z`, `.rar`, `.tar.xz`, `.tar.zst`,
 /// `.tar.bz2`, `.xz`, `.zst`, `.bz2`) via host `tar` or `7z` into a private temporary
 /// directory that is deleted before returning.

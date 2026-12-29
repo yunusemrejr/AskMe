@@ -9,6 +9,8 @@
 //! decoding (`pdf_page:`, `zip_entry:`, `local_img:`), and leak-free process
 //! cleanup on stop/drop.
 
+pub mod members;
+
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -540,6 +542,7 @@ impl MediaPlayer {
     /// Loads and starts playing a video or audio file immediately from `start_sec`.
     pub fn play_from(&mut self, path: &Path, is_video: bool, duration_sec: f32, start_sec: f32) {
         self.stop();
+        members::ensure_unpacked(path);
 
         // Preserve any pre-loaded still frame belonging to this same video so the
         // preview never flashes blank or stale between `show_still_frame` and `play_from`.
@@ -690,6 +693,7 @@ impl MediaPlayer {
     /// reaping the detached child on a background thread so it never becomes a zombie.
     pub fn open_external_mpv(&self) {
         if let Some(ref path) = self.source_path {
+            members::ensure_unpacked(path);
             let start_arg = format!("--start={:.2}", sanitize_sec(self.position_sec()));
             if let Ok(mut child) = Command::new("mpv")
                 .arg(start_arg)

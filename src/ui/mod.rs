@@ -14,15 +14,15 @@ pub(crate) mod ffi;
 pub(crate) mod pixel;
 pub(crate) mod theme;
 
-use std::cell::Cell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_uint};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -31,7 +31,7 @@ use crate::index::{AskMeIndex, SearchMatch};
 use crate::ingest::media::decode_image_preview;
 use crate::ingest::{format_timestamp, ingest_paths_parallel, IngestProgress, IngestedFile};
 use crate::media::{
-    load_document_visual_bgra, load_still_frame_bgra_exact, BgraFrame, MediaPlayer,
+    load_document_visual_bgra, load_still_frame_bgra_exact, members, BgraFrame, MediaPlayer,
 };
 use crate::ml::{AskMeEncoder, Modality};
 use crate::objects::position_bucket;
@@ -52,7 +52,12 @@ extern "C" {
 
 const PREVIEW_CACHE_MAX: usize = 24;
 const SYNC_PREVIEW_MAX_BYTES: u64 = 6 * 1024 * 1024;
-const MAX_ROW_FRESH_DECODES: usize = 8;
+/// Thumbnails kept for rows that come back as the query is edited (12 KB each).
+const THUMB_CACHE_MAX: usize = 512;
+/// Rows that get a thumbnail per search; the rest are far below the first screen.
+const MAX_ROW_THUMBS: usize = 60;
+/// Ticks (33 ms) to wait for more typing before searching.
+const SEARCH_DELAY_TICKS: u64 = 4;
 
 /// Optional startup configuration for launching the GUI.
 /// Kept backward compatible with `src/main.rs`.
@@ -96,11 +101,75 @@ struct PreviewResult {
     frame: Option<BgraFrame>,
 }
 
+/// Thumbnail of a result row, filled in once it has been decoded.
+type ThumbSlot = Rc<RefCell<Option<Rc<BgraFrame>>>>;
+
 /// Owned per-row drawing payload freed cleanly via GLib `destroy_data`.
 struct RowGlyphData {
     modality: Modality,
     dark_flag: Rc<Cell<bool>>,
-    thumb: Option<BgraFrame>,
+    thumb: ThumbSlot,
+}
+
+/// A row waiting for its thumbnail. `glyph` lives until the result list is rebuilt,
+/// which clears these first.
+struct RowThumb {
+    key: String,
+    slot: ThumbSlot,
+    glyph: *mut GtkWidget,
+}
+
+/// Everything a worker needs to make one thumbnail.
+struct ThumbJob {
+    key: String,
+    kind: PreviewKind,
+    path: String,
+    visual_ref: Option<String>,
+    start_sec: f32,
+    bbox: Option<[f32; 4]>,
+}
+
+impl ThumbJob {
+    fn for_match(m: &SearchMatch) -> Option<Self> {
+        let kind = match m.modality {
+            Modality::Image => PreviewKind::Image,
+            Modality::Video => PreviewKind::VideoStill,
+            Modality::Document if m.hit.visual_ref.is_some() => PreviewKind::DocumentVisual,
+            _ => return None,
+        };
+        let path = readable_path(m);
+        let visual_ref = m.hit.visual_ref.clone().filter(|_| kind == PreviewKind::DocumentVisual);
+        let start_sec = if kind == PreviewKind::VideoStill { m.hit.start_sec } else { 0.0 };
+        let bbox = m.hit.matched_bbox;
+        let frame_key = preview_cache_key(kind, &path, visual_ref.as_deref(), start_sec);
+        Some(Self {
+            key: format!("{frame_key}#{bbox:?}"),
+            kind,
+            path,
+            visual_ref,
+            start_sec,
+            bbox,
+        })
+    }
+
+    fn decode(&self) -> Option<BgraFrame> {
+        if self.kind == PreviewKind::VideoStill {
+            members::ensure_unpacked(Path::new(&self.path));
+            return load_still_frame_bgra_exact(&self.path, self.start_sec, 160, 120).map(
+                |(data, width, height)| BgraFrame {
+                    width,
+                    height,
+                    data,
+                },
+            );
+        }
+        decode_preview_frame(self.kind, &self.path, self.visual_ref.as_deref(), self.start_sec)
+    }
+}
+
+/// Path a match's file can be read from, also when it sits inside an archive.
+fn readable_path(m: &SearchMatch) -> String {
+    members::path_for(&m.source_path, m.archive_member.as_deref())
 }
 
 extern "C" fn drop_row_glyph_data(data: gpointer, _closure: gpointer) {
@@ -136,6 +205,14 @@ struct AppState {
     preview_cache_order: VecDeque<String>,
     sync_initial_preview: bool,
 
+    // Row thumbnails, decoded by background workers
+    thumb_cache: HashMap<String, Rc<BgraFrame>>,
+    thumb_cache_order: VecDeque<String>,
+    row_thumbs: Vec<RowThumb>,
+    /// Bumped by every search, so workers drop thumbnails nobody is waiting for.
+    thumb_gen: Arc<AtomicU64>,
+    thumb_done: Arc<Mutex<Vec<(String, BgraFrame)>>>,
+
     // Async preview generation guard
     preview_gen: u64,
     preview_done: Arc<Mutex<Option<PreviewResult>>>,
@@ -149,6 +226,10 @@ struct AppState {
     tick: u64,
     drag_hover: bool,
     search_pulse_until: u64,
+    /// Tick at which edited search text is searched for.
+    search_due: Option<u64>,
+    /// Row to bring into view once GTK has laid the list out.
+    scroll_to_row: Option<usize>,
     ingesting: bool,
     ingest_progress: Option<Arc<IngestProgress>>,
     ingest_done: Arc<Mutex<Option<IngestDone>>>,
@@ -170,6 +251,7 @@ struct AppState {
     main_stack: *mut GtkWidget,
     drop_canvas: *mut GtkWidget,
     left_stack: *mut GtkWidget,
+    left_scroll: *mut GtkWidget,
     result_list: *mut GtkWidget,
     empty_title_lbl: *mut GtkWidget,
     empty_sub_lbl: *mut GtkWidget,
@@ -196,10 +278,11 @@ struct AppState {
     shortcut_lbl: *mut GtkWidget,
 }
 
-const FILTER_LABELS: [&str; 6] = ["All", "Docs", "Code", "Image", "Audio", "Video"];
-const FILTER_DEFS: [Option<Modality>; 6] = [
+const FILTER_LABELS: [&str; 7] = ["All", "Docs", "Text", "Code", "Image", "Audio", "Video"];
+const FILTER_DEFS: [Option<Modality>; 7] = [
     None,
     Some(Modality::Document),
+    Some(Modality::Text),
     Some(Modality::Code),
     Some(Modality::Image),
     Some(Modality::Audio),
@@ -628,6 +711,11 @@ pub fn run_gui(opts: GuiOptions) {
         preview_cache: HashMap::new(),
         preview_cache_order: VecDeque::new(),
         sync_initial_preview: false,
+        thumb_cache: HashMap::new(),
+        thumb_cache_order: VecDeque::new(),
+        row_thumbs: Vec::new(),
+        thumb_gen: Arc::new(AtomicU64::new(0)),
+        thumb_done: Arc::new(Mutex::new(Vec::new())),
         preview_gen: 0,
         preview_done: Arc::new(Mutex::new(None)),
         dark_mode: start_dark,
@@ -638,6 +726,8 @@ pub fn run_gui(opts: GuiOptions) {
         tick: 0,
         drag_hover: false,
         search_pulse_until: 0,
+        search_due: None,
+        scroll_to_row: None,
         ingesting: false,
         ingest_progress: None,
         ingest_done: Arc::new(Mutex::new(None)),
@@ -657,6 +747,7 @@ pub fn run_gui(opts: GuiOptions) {
         main_stack,
         drop_canvas,
         left_stack,
+        left_scroll,
         result_list,
         empty_title_lbl,
         empty_sub_lbl,
@@ -703,6 +794,7 @@ pub fn run_gui(opts: GuiOptions) {
     connect_signal(doc_minimap as gpointer, "button-press-event", on_minimap_click as gpointer, state_ptr as gpointer);
 
     connect_signal(search_entry as gpointer, "changed", on_search_changed as gpointer, state_ptr as gpointer);
+    connect_signal(search_entry as gpointer, "activate", on_search_activate as gpointer, state_ptr as gpointer);
     connect_signal(search_entry as gpointer, "icon-release", on_search_icon_release as gpointer, state_ptr as gpointer);
     connect_signal(result_list as gpointer, "row-selected", on_row_selected as gpointer, state_ptr as gpointer);
     connect_signal(add_files_btn as gpointer, "clicked", on_add_files as gpointer, state_ptr as gpointer);
@@ -744,7 +836,8 @@ pub fn run_gui(opts: GuiOptions) {
             2 => on_filter_2,
             3 => on_filter_3,
             4 => on_filter_4,
-            _ => on_filter_5,
+            5 => on_filter_5,
+            _ => on_filter_6,
         };
         connect_signal(btn as gpointer, "clicked", cb as gpointer, state_ptr as gpointer);
     }
@@ -761,6 +854,7 @@ pub fn run_gui(opts: GuiOptions) {
         } else if let Some(q) = st.pending_initial_query.take() {
             let cq = cstr(&q);
             gtk_entry_set_text(st.search_entry as *mut GtkEntry, cq.as_ptr());
+            st.flush_search();
             if let Some(sel) = st.pending_initial_select.take() {
                 st.sync_initial_preview = true;
                 st.select_match_row(sel);
@@ -775,7 +869,9 @@ pub fn run_gui(opts: GuiOptions) {
         remove_timeout(boxed.timeout_id);
         boxed.timeout_id = 0;
         boxed.player.clear_media();
+        boxed.thumb_gen.fetch_add(1, Ordering::Relaxed);
         drop(boxed);
+        members::clean_up();
     }
 }
 
@@ -896,6 +992,7 @@ fn decode_preview_frame(
     visual_ref: Option<&str>,
     start_sec: f32,
 ) -> Option<BgraFrame> {
+    members::ensure_unpacked(Path::new(source_path));
     match kind {
         PreviewKind::Image => {
             let p = PathBuf::from(source_path);
@@ -1155,6 +1252,7 @@ impl AppState {
         if let Some(q) = self.pending_initial_query.take() {
             let cq = cstr(&q);
             unsafe { gtk_entry_set_text(self.search_entry as *mut GtkEntry, cq.as_ptr()) };
+            self.flush_search();
         }
         if let Some(sel) = self.pending_initial_select.take() {
             self.sync_initial_preview = true;
@@ -1216,6 +1314,11 @@ impl AppState {
 
     fn refresh_corpus_view(&mut self) {
         let (nf, _nc) = self.index.counts();
+        // Files may have changed, so pictures of them have to be made again.
+        self.thumb_cache.clear();
+        self.thumb_cache_order.clear();
+        self.preview_cache.clear();
+        self.preview_cache_order.clear();
         let file_word = if nf == 1 { "file" } else { "files" };
         let c_txt = cstr(&format!("{nf} {file_word}"));
         unsafe { gtk_label_set_text(self.counter_lbl as *mut GtkLabel, c_txt.as_ptr()) };
@@ -1290,7 +1393,15 @@ impl AppState {
         }
     }
 
+    /// Searches right away if edited text is still waiting to be searched for.
+    fn flush_search(&mut self) {
+        if self.search_due.is_some() {
+            self.run_search();
+        }
+    }
+
     fn run_search(&mut self) {
+        self.search_due = None;
         let query = self.current_query();
         let trimmed = query.trim();
         self.update_search_clear_icon(!trimmed.is_empty());
@@ -1319,102 +1430,19 @@ impl AppState {
             self.set_status("");
         }
 
-        // Rebuild flat clickable GtkListBox rows (with real cropped visual thumbnails when cached/fast)
+        // Rebuild flat clickable GtkListBox rows. Thumbnails known from an earlier search
+        // show at once; the others are decoded by workers and drawn when they arrive.
+        self.row_thumbs.clear();
         clear_container(self.result_list);
-        let mut fresh_decodes = 0usize;
-        let mut video_thumb_decodes: HashSet<String> = HashSet::new();
+        let mut thumb_jobs: Vec<ThumbJob> = Vec::new();
         let matches_snapshot = self.matches.clone();
         unsafe {
             for m in &matches_snapshot {
-                let thumb = match m.modality {
-                    Modality::Image => {
-                        let key = preview_cache_key(PreviewKind::Image, &m.source_path, None, 0.0);
-                        let frame_opt = if let Some(f) = self.cache_preview_get(&key) {
-                            Some(f)
-                        } else if fresh_decodes < MAX_ROW_FRESH_DECODES
-                            && is_fast_sync_source(PreviewKind::Image, &m.source_path, None)
-                        {
-                            fresh_decodes += 1;
-                            let dec = decode_preview_frame(PreviewKind::Image, &m.source_path, None, 0.0);
-                            if let Some(ref f) = dec {
-                                self.cache_preview_insert(key, f.clone());
-                            }
-                            dec
-                        } else {
-                            None
-                        };
-                        frame_opt.and_then(|f| make_row_thumbnail(&f, m.hit.matched_bbox, 64, 48))
-                    }
-                    Modality::Document if m.hit.visual_ref.is_some() => {
-                        let vref = m.hit.visual_ref.as_deref();
-                        let key =
-                            preview_cache_key(PreviewKind::DocumentVisual, &m.source_path, vref, 0.0);
-                        let frame_opt = if let Some(f) = self.cache_preview_get(&key) {
-                            Some(f)
-                        } else if fresh_decodes < MAX_ROW_FRESH_DECODES
-                            && is_fast_sync_source(
-                                PreviewKind::DocumentVisual,
-                                &m.source_path,
-                                vref,
-                            )
-                        {
-                            fresh_decodes += 1;
-                            let dec = decode_preview_frame(
-                                PreviewKind::DocumentVisual,
-                                &m.source_path,
-                                vref,
-                                0.0,
-                            );
-                            if let Some(ref f) = dec {
-                                self.cache_preview_insert(key, f.clone());
-                            }
-                            dec
-                        } else {
-                            None
-                        };
-                        frame_opt.and_then(|f| make_row_thumbnail(&f, m.hit.matched_bbox, 64, 48))
-                    }
-                    Modality::Video => {
-                        let full_key = preview_cache_key(
-                            PreviewKind::VideoStill,
-                            &m.source_path,
-                            None,
-                            m.hit.start_sec,
-                        );
-                        let thumb_key = format!(
-                            "vthumb:{}:{}",
-                            m.source_path,
-                            (m.hit.start_sec * 1000.0).round() as i64
-                        );
-                        let frame_opt = if let Some(f) = self.cache_preview_get(&full_key) {
-                            Some(f)
-                        } else if let Some(f) = self.cache_preview_get(&thumb_key) {
-                            Some(f)
-                        } else if video_thumb_decodes.len() < 6
-                            && video_thumb_decodes.insert(thumb_key.clone())
-                        {
-                            let dec = load_still_frame_bgra_exact(
-                                &m.source_path,
-                                m.hit.start_sec,
-                                160,
-                                120,
-                            )
-                            .map(|(data, width, height)| BgraFrame {
-                                width,
-                                height,
-                                data,
-                            });
-                            if let Some(ref f) = dec {
-                                self.cache_preview_insert(thumb_key, f.clone());
-                            }
-                            dec
-                        } else {
-                            None
-                        };
-                        frame_opt.and_then(|f| make_row_thumbnail(&f, m.hit.matched_bbox, 64, 48))
-                    }
-                    _ => None,
-                };
+                let thumb = ThumbSlot::default();
+                let thumb_job = ThumbJob::for_match(m);
+                if let Some(known) = thumb_job.as_ref().and_then(|j| self.thumb_cache.get(&j.key)) {
+                    *thumb.borrow_mut() = Some(Rc::clone(known));
+                }
 
                 let row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
 
@@ -1424,7 +1452,7 @@ impl AppState {
                 let gdata = Box::into_raw(Box::new(RowGlyphData {
                     modality: m.modality,
                     dark_flag: Rc::clone(&self.dark_flag),
-                    thumb,
+                    thumb: Rc::clone(&thumb),
                 })) as gpointer;
                 g_signal_connect_data(
                     glyph as gpointer,
@@ -1434,6 +1462,18 @@ impl AppState {
                     drop_row_glyph_data as gpointer,
                     0,
                 );
+                if let Some(job) = thumb_job.filter(|_| thumb.borrow().is_none()) {
+                    if self.row_thumbs.len() < MAX_ROW_THUMBS {
+                        self.row_thumbs.push(RowThumb {
+                            key: job.key.clone(),
+                            slot: thumb,
+                            glyph,
+                        });
+                        if !thumb_jobs.iter().any(|j| j.key == job.key) {
+                            thumb_jobs.push(job);
+                        }
+                    }
+                }
 
                 let text_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
                 let top_line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -1472,6 +1512,7 @@ impl AppState {
             }
             gtk_widget_show_all(self.result_list);
         }
+        self.start_thumb_workers(thumb_jobs);
 
         if !self.matches.is_empty() {
             unsafe {
@@ -1519,10 +1560,74 @@ impl AppState {
         }
     }
 
+    /// Decodes `jobs` in the background, first rows first, until the next search.
+    fn start_thumb_workers(&self, jobs: Vec<ThumbJob>) {
+        let gen = self.thumb_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let workers = jobs.len().min(2);
+        let jobs = Arc::new(jobs);
+        let next = Arc::new(AtomicUsize::new(0));
+        for _ in 0..workers {
+            let (jobs, next) = (Arc::clone(&jobs), Arc::clone(&next));
+            let (current, done) = (Arc::clone(&self.thumb_gen), Arc::clone(&self.thumb_done));
+            std::thread::spawn(move || {
+                while current.load(Ordering::Relaxed) == gen {
+                    let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
+                    let thumb = job.decode().and_then(|f| make_row_thumbnail(&f, job.bbox, 64, 48));
+                    if let (Some(thumb), Ok(mut done)) = (thumb, done.lock()) {
+                        done.push((job.key.clone(), thumb));
+                    }
+                }
+            });
+        }
+    }
+
+    /// Shows thumbnails the workers have finished since the last tick.
+    fn drain_thumbs(&mut self) {
+        let done = self.thumb_done.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
+        for (key, thumb) in done {
+            let thumb = Rc::new(thumb);
+            for row in self.row_thumbs.iter().filter(|r| r.key == key) {
+                *row.slot.borrow_mut() = Some(Rc::clone(&thumb));
+                unsafe { gtk_widget_queue_draw(row.glyph) };
+            }
+            if self.thumb_cache.insert(key.clone(), thumb).is_none() {
+                self.thumb_cache_order.push_back(key);
+            }
+            if self.thumb_cache_order.len() > THUMB_CACHE_MAX {
+                if let Some(oldest) = self.thumb_cache_order.pop_front() {
+                    self.thumb_cache.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    /// Keeps the selected row visible while moving through results with the keyboard.
+    fn scroll_to_selected_row(&mut self) {
+        let Some(idx) = self.scroll_to_row else {
+            return;
+        };
+        unsafe {
+            let row = gtk_list_box_get_row_at_index(self.result_list as *mut GtkListBox, idx as gint);
+            let vadj = gtk_scrolled_window_get_vadjustment(self.left_scroll as *mut GtkScrolledWindow);
+            let mut area = GtkAllocation::default();
+            if !row.is_null() && !vadj.is_null() {
+                gtk_widget_get_allocation(row as *mut GtkWidget, &mut area);
+                if area.height <= 1 {
+                    return; // Not laid out yet: try again on the next tick.
+                }
+                gtk_adjustment_clamp_page(vadj, area.y as f64, (area.y + area.height) as f64);
+            }
+        }
+        self.scroll_to_row = None;
+    }
+
     fn select_match_row(&mut self, idx: usize) {
         if idx >= self.matches.len() {
             return;
         }
+        self.scroll_to_row = Some(idx);
         // Guard against re-entrant double-open from `gtk_list_box_select_row`
         self.suppress_row_select = true;
         unsafe {
@@ -1754,7 +1859,7 @@ impl AppState {
                         cstr("visual").as_ptr(),
                     );
                 }
-                self.spawn_async_preview(PreviewKind::Image, m.source_path.clone(), None, 0.0);
+                self.spawn_async_preview(PreviewKind::Image, readable_path(&m), None, 0.0);
                 unsafe { gtk_widget_queue_draw(self.visual_canvas) };
             }
             Modality::Document if has_doc_visual && !self.doc_show_text => {
@@ -1768,7 +1873,7 @@ impl AppState {
                 }
                 self.spawn_async_preview(
                     PreviewKind::DocumentVisual,
-                    m.source_path.clone(),
+                    readable_path(&m),
                     hit.visual_ref.clone(),
                     0.0,
                 );
@@ -1780,7 +1885,7 @@ impl AppState {
             Modality::Video => {
                 let dur = m.duration_sec.max(0.1);
                 let start = hit.start_sec.clamp(0.0, (dur - 0.05).max(0.0));
-                self.player.source_path = Some(PathBuf::from(&m.source_path));
+                self.player.source_path = Some(PathBuf::from(readable_path(&m)));
                 self.player.is_video = true;
                 self.player.duration_sec = dur;
                 self.player.base_sec = start;
@@ -1796,7 +1901,7 @@ impl AppState {
                 }
                 self.spawn_async_preview(
                     PreviewKind::VideoStill,
-                    m.source_path.clone(),
+                    readable_path(&m),
                     None,
                     start,
                 );
@@ -1808,7 +1913,7 @@ impl AppState {
             Modality::Audio => {
                 let dur = m.duration_sec.max(0.1);
                 let start = hit.start_sec.clamp(0.0, (dur - 0.05).max(0.0));
-                self.player.source_path = Some(PathBuf::from(&m.source_path));
+                self.player.source_path = Some(PathBuf::from(readable_path(&m)));
                 self.player.is_video = false;
                 self.player.duration_sec = dur;
                 self.player.base_sec = start;
@@ -1977,7 +2082,7 @@ impl AppState {
             if self.player.is_video {
                 self.spawn_async_preview(
                     PreviewKind::VideoStill,
-                    cur.source_path,
+                    readable_path(&cur),
                     None,
                     self.player.base_sec,
                 );
@@ -2008,6 +2113,12 @@ extern "C" fn on_tick(data: gpointer) -> gboolean {
     unsafe {
         let st = &mut *(data as *mut AppState);
         st.tick = st.tick.wrapping_add(1);
+
+        if st.search_due.is_some_and(|due| st.tick >= due) {
+            st.run_search();
+        }
+        st.drain_thumbs();
+        st.scroll_to_selected_row();
 
         // Drain completed async preview load (always cache valid frames; discard stale display)
         let preview_opt = st.preview_done.lock().ok().and_then(|mut g| g.take());
@@ -2098,7 +2209,7 @@ extern "C" fn on_draw_glyph(w: *mut GtkWidget, cr: *mut cairo_t, data: gpointer)
         let ah = gtk_widget_get_allocated_height(w) as f64;
         let g = &*(data as *const RowGlyphData);
         let pal = palette(g.dark_flag.get());
-        if let Some(ref thumb) = g.thumb {
+        if let Some(ref thumb) = *g.thumb.borrow() {
             draw_thumbnail_tile(cr, aw, ah, &thumb.data, thumb.width, thumb.height, pal);
         } else {
             draw_modality_glyph(cr, aw, ah, g.modality, pal);
@@ -2335,8 +2446,14 @@ extern "C" fn on_visual_click(_w: *mut GtkWidget, ev: gpointer, data: gpointer) 
 extern "C" fn on_search_changed(_entry: *mut GtkWidget, data: gpointer) {
     unsafe {
         let st = &mut *(data as *mut AppState);
-        st.run_search();
+        // Searching rebuilds the whole result list, so wait for a short pause in typing.
+        st.update_search_clear_icon(!st.current_query().is_empty());
+        st.search_due = Some(st.tick + SEARCH_DELAY_TICKS);
     }
+}
+
+extern "C" fn on_search_activate(_entry: *mut GtkWidget, data: gpointer) {
+    unsafe { (&mut *(data as *mut AppState)).flush_search() };
 }
 
 extern "C" fn on_search_icon_release(
@@ -2500,7 +2617,7 @@ extern "C" fn on_seek_back(_btn: *mut GtkWidget, data: gpointer) {
             st.player.base_sec = p;
             if let Some(m) = st.current_selected_match().cloned() {
                 if st.player.is_video {
-                    st.spawn_async_preview(PreviewKind::VideoStill, m.source_path, None, p);
+                    st.spawn_async_preview(PreviewKind::VideoStill, readable_path(&m), None, p);
                 }
             }
             st.update_media_labels();
@@ -2520,7 +2637,7 @@ extern "C" fn on_seek_fwd(_btn: *mut GtkWidget, data: gpointer) {
             st.player.base_sec = p;
             if let Some(m) = st.current_selected_match().cloned() {
                 if st.player.is_video {
-                    st.spawn_async_preview(PreviewKind::VideoStill, m.source_path, None, p);
+                    st.spawn_async_preview(PreviewKind::VideoStill, readable_path(&m), None, p);
                 }
             }
             st.update_media_labels();
@@ -2548,8 +2665,10 @@ extern "C" fn on_open_external_any(_btn: *mut GtkWidget, data: gpointer) {
                 gtk_button_set_label(st.play_btn as *mut GtkButton, cstr("Play").as_ptr());
                 st.player.open_external_mpv();
             } else {
+                let path = readable_path(&m);
+                members::ensure_unpacked(Path::new(&path));
                 let _ = Command::new("xdg-open")
-                    .arg(&m.source_path)
+                    .arg(&path)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -2598,6 +2717,9 @@ extern "C" fn on_key_press(_w: *mut GtkWidget, ev: gpointer, data: gpointer) -> 
             }
             return TRUE;
         }
+        if keyval == GDK_KEY_DOWN || keyval == GDK_KEY_UP {
+            st.flush_search();
+        }
         if keyval == GDK_KEY_DOWN && !text_focused && !st.matches.is_empty() {
             let next = st
                 .selected_idx
@@ -2643,4 +2765,7 @@ extern "C" fn on_filter_4(_b: *mut GtkWidget, d: gpointer) {
 }
 extern "C" fn on_filter_5(_b: *mut GtkWidget, d: gpointer) {
     unsafe { (&mut *(d as *mut AppState)).set_filter(5) };
+}
+extern "C" fn on_filter_6(_b: *mut GtkWidget, d: gpointer) {
+    unsafe { (&mut *(d as *mut AppState)).set_filter(6) };
 }
