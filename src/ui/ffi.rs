@@ -61,6 +61,7 @@ pub const GDK_KEY_LEFT: c_uint = 0xff51;
 pub const GDK_KEY_UP: c_uint = 0xff52;
 pub const GDK_KEY_RIGHT: c_uint = 0xff53;
 pub const GDK_KEY_DOWN: c_uint = 0xff54;
+pub const GDK_KEY_F5: c_uint = 0xffc2;
 pub const GDK_KEY_D: c_uint = 0x0064;
 pub const GDK_KEY_F: c_uint = 0x0066;
 pub const GDK_KEY_K: c_uint = 0x006b;

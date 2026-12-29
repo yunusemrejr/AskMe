@@ -18,6 +18,9 @@ Drag and drop files, recursive folders, archives, PDFs, Office decks, source cod
   - Extracts embedded images natively from `.docx`, `.pptx`, `.xlsx`, `.odt`, `.odp`, `.ods`, `.epub`, and local HTML/Markdown images, and renders PDF pages via `pdftoppm` so vector icons, charts, and diagrams inside PDFs are visually searchable and pinpointed.
   - Runs optional bounded `tesseract` OCR on scanned/image-only PDF pages and text-dense images/video title cards.
   - Hardened archive & format parsers: verified ZLIB Adler-32 / GZIP CRC-32, bounded external archive extraction, UTF-8-safe slicing, TypeScript `.ts` code detection (never misclassified as MPEG-TS video), EPUB spine order, and aligned XLSX shared strings.
+- **Incremental Indexing & Sync**:
+  - Added folders are remembered. `Sync` (`F5`) reads only new and changed files, drops deleted ones, and shows how many changed since last time. Files on a disconnected drive are kept.
+  - `Stop` keeps everything read so far, files dropped during indexing are queued, long runs are saved every 20 seconds, and the window stays usable throughout.
 - **Custom On-Device Object Detector & Tracker (`AskMe-TinyDet`)**:
   - 113,979-parameter anchor-free FCOS int8 detector (`assets/detector.amw`, 128.6 KB `AMW1`) with SIMD-accelerated inference, active-frame video un-letterboxing, and constant-velocity multi-object tracking.
 - **Optical Pinpoint Bench GTK 3 GUI**:
@@ -53,6 +56,8 @@ Installs `~/.local/bin/askme`, `~/.local/share/applications/askme.desktop`, and 
 ```bash
 ./run.sh --cli --add ./my_folder --query "a tinfoil icon" --objects
 ./run.sh --cli --stats
+./run.sh --cli --sync              # read new and changed files, drop deleted ones
+./run.sh --cli --remove ./my_folder
 ./run.sh --cli --clear
 ./run.sh --bench
 ./run.sh --bench-video ~/clip.mp4

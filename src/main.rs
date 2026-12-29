@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use askme::index::store::{default_index_path, load_index, save_index};
 use askme::index::AskMeIndex;
-use askme::ingest::ingest_paths_parallel;
+use askme::index::sync::SyncReport;
 use askme::ml::AskMeEncoder;
 use askme::objects::DetectedObject;
 use askme::ui::{run_gui, GuiOptions};
@@ -20,6 +20,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cli_mode = false;
     let mut clear_index = false;
+    let mut update = UpdateOptions::default();
     let mut show_stats = false;
     let mut show_objects = false;
     let mut index_path: Option<PathBuf> = None;
@@ -49,6 +50,16 @@ fn main() {
                 show_objects = true;
             }
             "--clear" => clear_index = true,
+            "--sync" => {
+                cli_mode = true;
+                update.sync_all = true;
+            }
+            "--force" => update.force = true,
+            "--remove" if i + 1 < args.len() => {
+                i += 1;
+                cli_mode = true;
+                update.remove.push(PathBuf::from(&args[i]));
+            }
             "--stats" => {
                 cli_mode = true;
                 show_stats = true;
@@ -104,7 +115,7 @@ fn main() {
     if bench {
         run_bench(bench_video.as_deref());
     } else if cli_mode {
-        run_cli(index_path, clear_index, show_stats, show_objects, paths, query);
+        run_cli(index_path, clear_index, show_stats, show_objects, paths, update, query);
     } else {
         if clear_index {
             let p = index_path.clone().unwrap_or_else(default_index_path);
@@ -122,12 +133,24 @@ fn main() {
     }
 }
 
+/// How the command line changes the index besides adding paths.
+#[derive(Default)]
+struct UpdateOptions {
+    /// Check everything added earlier for new, changed, and deleted files.
+    sync_all: bool,
+    /// Read files again even if they look unchanged.
+    force: bool,
+    /// Files and folders to take out of the index.
+    remove: Vec<PathBuf>,
+}
+
 fn run_cli(
     index_path_opt: Option<PathBuf>,
     clear_index: bool,
     show_stats: bool,
     show_objects: bool,
     paths: Vec<PathBuf>,
+    update: UpdateOptions,
     query: Option<String>,
 ) {
     let index_path = index_path_opt.unwrap_or_else(default_index_path);
@@ -147,17 +170,31 @@ fn run_cli(
         return;
     }
 
-    if !paths.is_empty() {
+    if !paths.is_empty() || update.sync_all || !update.remove.is_empty() {
         let t0 = Instant::now();
-        let ingested = ingest_paths_parallel(&paths, &encoder, None);
-        let added_files = ingested.len();
-        let added_chunks: usize = ingested.iter().map(|f| f.chunks.len()).sum();
-        index.upsert_files(ingested);
+        let taken_out: usize = update.remove.iter().map(|p| index.remove_path(p)).sum();
+        let mut report = SyncReport {
+            removed: taken_out,
+            ..Default::default()
+        };
+        for missing in paths.iter().filter(|p| !p.exists()) {
+            eprintln!("Warning: {} does not exist", missing.display());
+        }
+        if !paths.is_empty() {
+            let added = index.sync(Some(&paths), update.force, &encoder, None, Some(&index_path));
+            report = report.then(added);
+        }
+        if update.sync_all {
+            let synced = index.sync(None, update.force, &encoder, None, Some(&index_path));
+            report = report.then(synced);
+        }
         if let Err(e) = save_index(&index, &index_path) {
             eprintln!("Warning: could not persist index: {e}");
         }
         println!(
-            "Ingested {added_files} files ({added_chunks} chunks) in {:.1} ms (model init {:.2} ms, InfoNCE loss {:.3})",
+            "{} ({} new chunks) in {:.1} ms (model init {:.2} ms, InfoNCE loss {:.3})",
+            report.summary(),
+            report.sections,
             t0.elapsed().as_secs_f64() * 1000.0,
             init_ms,
             encoder.aligner.calibration_loss
@@ -261,6 +298,9 @@ fn print_help() {
            --bench              Emit JSON benchmark (weights/binary size, detector latency, index growth)\n  \
            --bench-video <MP4>  Benchmark JSON plus ingestion stats for a video\n  \
            --clear              Clear the index before indexing\n  \
+           --sync               Update added folders: read new and changed files, drop deleted ones\n  \
+           --force              Read files again even if they have not changed\n  \
+           --remove <PATH>      Take a file or folder out of the index\n  \
            --size <WxH>         Initial GUI window size (e.g. 1200x760)\n  \
            --select <N>         Auto-select Nth result row on startup\n  \
            --muted              Start inline media player muted\n  \

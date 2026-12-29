@@ -29,6 +29,11 @@
 | `src/media/mod.rs` | Synchronized BGRA video + PipeWire/ALSA audio controller with deterministic thread-join-first child cleanup, audio-clock A/V sync, `clear_media()`, `load_document_visual_bgra()`, and `load_still_frame_bgra_exact()`. |
 | `src/ui/` | Optical Pinpoint Bench GTK 3 + Cairo GUI: Studio Light & Dark themes (`theme.rs`), geometric vector Owl mark, cropped thumbnails, pinpoint overlays, 2× Optical Loupe inset, match-pin timeline, and 24px document minimap (`pixel.rs`), leak-free RAII CSS & FFI (`ffi.rs`), and cached + generation-tagged async master-detail bench (`mod.rs`). |
 
+## Index Jobs & Sync
+
+- **Index Jobs (`src/index/sync.rs`)**: Adding, syncing, and removing run one at a time on a worker thread against a copy of the indexed content; the GTK thread keeps searching the current index and swaps in the finished one. A sync compares size and modification time, and re-reads files once when `INGEST_VERSION` is raised. Bump it whenever extraction or encoding improves.
+- **Catalog**: Added folders, removed paths, and files without content are stored in a `CATL` section after the last chunk. v0.3.0 ignores it, so indexes stay readable in both directions.
+
 ## Threading & Persistence Model
 
 - **GTK Main Thread**: Owns all widgets, caches up to 24 decoded BGRA preview frames (`preview_cache`), runs fast synchronous decode for small images/ZIP visuals, and dispatches heavy PDF/video still decodes off-thread tagged with a monotonic `preview_gen` counter drained in a 30 Hz `g_timeout_add` loop (cleaned up via `g_source_remove` on destroy).

@@ -11,10 +11,10 @@ pub mod deflate;
 pub mod documents;
 pub mod media;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
@@ -50,19 +50,11 @@ pub struct ChunkVisualExtras {
 
 type ExtrasKey = (String, Option<String>, u64);
 
-struct ExtrasCache {
-    map: HashMap<ExtrasKey, Vec<ChunkVisualExtras>>,
-    order: VecDeque<ExtrasKey>,
-}
+type ExtrasCache = HashMap<ExtrasKey, Vec<ChunkVisualExtras>>;
 
 fn extras_cache() -> &'static Mutex<ExtrasCache> {
     static CACHE: OnceLock<Mutex<ExtrasCache>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(ExtrasCache {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-        })
-    })
+    CACHE.get_or_init(Mutex::default)
 }
 
 fn store_file_chunk_extras(
@@ -77,18 +69,14 @@ fn store_file_chunk_extras(
     {
         return;
     }
-    const MAX_CACHED_FILES: usize = 512;
-    let key = (source_path.to_string(), archive_member.clone(), content_hash);
+    // Only a backstop for callers that never store what they read: a sync takes its
+    // entries out again. Evicting earlier would strip pinpoint regions from large batches.
+    const MAX_CACHED_FILES: usize = 65_536;
     if let Ok(mut cache) = extras_cache().lock() {
-        if !cache.map.contains_key(&key) {
-            cache.order.push_back(key.clone());
+        if cache.len() >= MAX_CACHED_FILES {
+            cache.clear();
         }
-        cache.map.insert(key, extras);
-        while cache.order.len() > MAX_CACHED_FILES {
-            if let Some(old) = cache.order.pop_front() {
-                cache.map.remove(&old);
-            }
-        }
+        cache.insert((source_path.to_string(), archive_member.clone(), content_hash), extras);
     }
 }
 
@@ -102,7 +90,17 @@ pub fn get_file_chunk_extras(
     extras_cache()
         .lock()
         .ok()
-        .and_then(|cache| cache.map.get(&key).cloned())
+        .and_then(|cache| cache.get(&key).cloned())
+}
+
+/// Takes the sidecar extras of one file out of the cache, once they have been stored.
+pub fn take_file_chunk_extras(
+    source_path: &str,
+    archive_member: &Option<String>,
+    content_hash: u64,
+) -> Option<Vec<ChunkVisualExtras>> {
+    let key = (source_path.to_string(), archive_member.clone(), content_hash);
+    extras_cache().lock().ok()?.remove(&key)
 }
 
 fn unique_ingest_temp(prefix: &str, ext: &str) -> PathBuf {
@@ -161,6 +159,8 @@ pub struct IngestProgress {
     pub done_files: AtomicUsize,
     pub total_chunks: AtomicUsize,
     pub current_label: Mutex<String>,
+    /// Set to finish the files being read and skip the rest.
+    pub cancel: AtomicBool,
 }
 
 /// One encoded searchable unit (paragraph, slide, page, code block, image,
@@ -226,7 +226,8 @@ pub fn expand_input_paths(inputs: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn walk_dir_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > 12 || out.len() >= 4096 {
+    const MAX_FILES: usize = 100_000;
+    if depth > 24 || out.len() >= MAX_FILES {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -239,12 +240,12 @@ fn walk_dir_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         }
         let name = entry.file_name();
         let name_s = name.to_string_lossy();
-        // Skip noisy VCS / build artifact directories inside dropped folders
+        // Skip build artifacts and hidden directories inside dropped folders: the latter
+        // hold caches, VCS data, and keys (`.git`, `.cache`, `.ssh`, `.gnupg`), not documents.
         if p.is_dir() {
-            if matches!(
-                name_s.as_ref(),
-                ".git" | "target" | "node_modules" | "__pycache__" | ".venv" | ".cache"
-            ) {
+            if name_s.starts_with('.')
+                || matches!(name_s.as_ref(), "target" | "node_modules" | "__pycache__")
+            {
                 continue;
             }
             walk_dir_recursive(&p, depth + 1, out);
@@ -266,6 +267,19 @@ pub fn ingest_paths_parallel(
         p.total_files.store(files.len(), Ordering::Relaxed);
         p.done_files.store(0, Ordering::Relaxed);
     }
+    ingest_files(&files, encoder, progress.as_deref())
+        .into_iter()
+        .flat_map(|(_, ingested)| ingested)
+        .collect()
+}
+
+/// Reads and encodes `files` on the worker pool, returning what each one contained in
+/// input order. Shorter than `files` only if [`IngestProgress::cancel`] was set.
+pub fn ingest_files(
+    files: &[PathBuf],
+    encoder: &AskMeEncoder,
+    progress: Option<&IngestProgress>,
+) -> Vec<(PathBuf, Vec<IngestedFile>)> {
     if files.is_empty() {
         return Vec::new();
     }
@@ -277,17 +291,20 @@ pub fn ingest_paths_parallel(
         .min(files.len());
 
     let cursor = AtomicUsize::new(0);
-    let results: Mutex<Vec<IngestedFile>> = Mutex::new(Vec::new());
+    let results: Mutex<Vec<(usize, Vec<IngestedFile>)>> = Mutex::new(Vec::new());
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
+                if progress.is_some_and(|p| p.cancel.load(Ordering::Relaxed)) {
+                    break;
+                }
                 let idx = cursor.fetch_add(1, Ordering::Relaxed);
                 if idx >= files.len() {
                     break;
                 }
                 let path = &files[idx];
-                if let Some(ref p) = progress {
+                if let Some(p) = progress {
                     if let Ok(mut lbl) = p.current_label.lock() {
                         *lbl = path
                             .file_name()
@@ -299,9 +316,9 @@ pub fn ingest_paths_parallel(
                 let batch = ingest_single_path(path, encoder);
                 let chunk_count: usize = batch.iter().map(|f| f.chunks.len()).sum();
                 if let Ok(mut guard) = results.lock() {
-                    guard.extend(batch);
+                    guard.push((idx, batch));
                 }
-                if let Some(ref p) = progress {
+                if let Some(p) = progress {
                     p.done_files.fetch_add(1, Ordering::Relaxed);
                     p.total_chunks.fetch_add(chunk_count, Ordering::Relaxed);
                 }
@@ -309,7 +326,12 @@ pub fn ingest_paths_parallel(
         }
     });
 
-    results.into_inner().unwrap_or_default()
+    let mut results = results.into_inner().unwrap_or_default();
+    results.sort_by_key(|&(idx, _)| idx);
+    results
+        .into_iter()
+        .map(|(idx, ingested)| (files[idx].clone(), ingested))
+        .collect()
 }
 
 /// Ingests one concrete file on disk (expanding archives into virtual member files).
@@ -435,7 +457,7 @@ fn ingest_bytes_or_disk(
         if std::fs::write(&tmp, bytes).is_ok() {
             let mut vf = ingest_video_file(&tmp, display_name, file_size, mtime, encoder);
             if let Some(ref mut f) = vf {
-                if let Some(extras) = get_file_chunk_extras(&tmp.to_string_lossy(), &None, f.content_hash) {
+                if let Some(extras) = take_file_chunk_extras(&tmp.to_string_lossy(), &None, f.content_hash) {
                     store_file_chunk_extras(source_path, &archive_member, f.content_hash, extras);
                 }
                 f.source_path = source_path.to_string();
