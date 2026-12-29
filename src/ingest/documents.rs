@@ -5,12 +5,13 @@
 //! - **Office OpenXML**: `.docx` (Word), `.pptx` (PowerPoint + speaker notes), `.xlsx` (Excel)
 //! - **OpenDocument**: `.odt`, `.odp`, `.ods`
 //! - **E-Books & Web**: `.epub`, `.html`, `.htm`, `.xml`, `.svg`, `.rtf`
-//! - **PDF**: Pure-Rust `FlateDecode` + `BT/ET` text-operator parser with
-//!   automatic `pdftotext -layout` fallback for CID/CMap-encoded PDFs
+//! - **PDF**: `pdftotext` (font-aware, true page numbers) with a pure-Rust
+//!   `FlateDecode` + `BT/ET` text-operator parser when poppler is not installed
 //! - **Markdown, Plain Text, Logs, CSV, JSON, YAML, TOML**
 //! - **35+ Programming Languages** split at function/class/struct/impl boundaries
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -99,36 +100,103 @@ pub fn extract_docx(bytes: &[u8]) -> Result<Vec<DocSection>, String> {
     Ok(group_paragraphs_into_sections(&paragraphs, "Section"))
 }
 
-/// Extracts slide-by-slide sections (plus speaker notes!) from a `.pptx` file.
-pub fn extract_pptx(bytes: &[u8]) -> Result<Vec<DocSection>, String> {
-    let entries = extract_zip(bytes)?;
-    let mut slides: Vec<(usize, String)> = Vec::new();
-    let mut notes: HashMap<usize, String> = HashMap::new();
+/// One `<Relationship>` of an OpenXML part, with its target resolved to a ZIP path.
+struct PartRel {
+    id: String,
+    kind: String,
+    target: String,
+}
 
-    for e in &entries {
-        if let Some(num) = parse_numbered_xml(&e.name, "ppt/slides/slide", ".xml") {
-            let xml = String::from_utf8_lossy(&e.data);
-            let paras = extract_xml_paragraphs(&xml, "a:p", "a:t");
-            let text = paras.join("\n");
-            if !text.trim().is_empty() {
-                slides.push((num, text));
-            }
-        } else if let Some(num) = parse_numbered_xml(&e.name, "ppt/notesSlides/notesSlide", ".xml") {
-            let xml = String::from_utf8_lossy(&e.data);
-            let paras = extract_xml_paragraphs(&xml, "a:p", "a:t");
-            let text = paras.join("\n");
-            if !text.trim().is_empty() {
-                notes.insert(num, text);
-            }
+type EntryMap<'a> = HashMap<&'a str, &'a crate::ingest::archive::ArchiveEntry>;
+
+/// Reads the `_rels/<part>.rels` relationships of an OpenXML part.
+fn read_part_rels(entries: &EntryMap, part: &str) -> Vec<PartRel> {
+    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
+    let rels_path = if dir.is_empty() {
+        format!("_rels/{file}.rels")
+    } else {
+        format!("{dir}/_rels/{file}.rels")
+    };
+    let Some(entry) = entries.get(rels_path.as_str()) else {
+        return Vec::new();
+    };
+    let xml = String::from_utf8_lossy(&entry.data);
+    iter_xml_elements(&xml, "Relationship")
+        .into_iter()
+        .filter_map(|el| {
+            let raw = extract_xml_attr(el, "Target")?;
+            let base = if raw.starts_with('/') { "" } else { dir };
+            Some(PartRel {
+                id: extract_xml_attr(el, "Id")?,
+                kind: extract_xml_attr(el, "Type").unwrap_or_default(),
+                target: resolve_zip_relative(base, &percent_decode(&raw))?,
+            })
+        })
+        .collect()
+}
+
+/// Lists `(display_number, zip_path)` of every slide in presentation order. Part
+/// names (`slide7.xml`) only reflect creation order, so they are just the fallback.
+fn pptx_slide_order(entries: &EntryMap) -> Vec<(usize, String)> {
+    const PRESENTATION: &str = "ppt/presentation.xml";
+    if let Some(pres) = entries.get(PRESENTATION) {
+        let rels = read_part_rels(entries, PRESENTATION);
+        let xml = String::from_utf8_lossy(&pres.data);
+        let ordered: Vec<(usize, String)> = iter_xml_elements(&xml, "p:sldId")
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, el)| {
+                let rid = extract_xml_attr(el, "r:id")?;
+                let rel = rels.iter().find(|r| r.id == rid)?;
+                entries
+                    .contains_key(rel.target.as_str())
+                    .then(|| (i + 1, rel.target.clone()))
+            })
+            .collect();
+        if !ordered.is_empty() {
+            return ordered;
         }
     }
+    let mut numbered: Vec<(usize, String)> = entries
+        .keys()
+        .filter_map(|name| {
+            parse_numbered_xml(name, "ppt/slides/slide", ".xml").map(|n| (n, name.to_string()))
+        })
+        .collect();
+    numbered.sort();
+    numbered
+}
 
-    slides.sort_by_key(|(n, _)| *n);
+/// Extracts slide-by-slide sections (plus speaker notes!) from a `.pptx` file.
+pub fn extract_pptx(bytes: &[u8]) -> Result<Vec<DocSection>, String> {
+    let archive = extract_zip(bytes)?;
+    let entries: EntryMap = archive.iter().map(|e| (e.name.as_str(), e)).collect();
+    let part_text = |name: &str| -> String {
+        entries
+            .get(name)
+            .map(|e| extract_xml_paragraphs(&String::from_utf8_lossy(&e.data), "a:p", "a:t").join("\n"))
+            .unwrap_or_default()
+    };
+
     let mut sections = Vec::new();
-    for (num, mut text) in slides {
-        if let Some(note) = notes.get(&num) {
-            text.push_str("\n\n[Speaker Notes]\n");
-            text.push_str(note);
+    for (num, slide_path) in pptx_slide_order(&entries) {
+        let mut text = part_text(&slide_path);
+        // `notesSlide1.xml` belongs to the first slide that HAS notes, not to slide 1,
+        // so follow the slide's own relationship.
+        let notes = read_part_rels(&entries, &slide_path)
+            .into_iter()
+            .find(|r| r.kind.ends_with("/notesSlide"))
+            .map(|r| part_text(&r.target))
+            .unwrap_or_default();
+        if !notes.trim().is_empty() {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str("[Speaker Notes]\n");
+            text.push_str(&notes);
+        }
+        if text.trim().is_empty() {
+            continue;
         }
         let line_cnt = text.lines().count().max(1);
         sections.push(DocSection {
@@ -141,28 +209,60 @@ pub fn extract_pptx(bytes: &[u8]) -> Result<Vec<DocSection>, String> {
     Ok(sections)
 }
 
-/// Extracts sheet-by-sheet tabular rows from an `.xlsx` workbook.
-pub fn extract_xlsx(bytes: &[u8]) -> Result<Vec<DocSection>, String> {
-    let entries = extract_zip(bytes)?;
-    let mut shared_strings = Vec::new();
-    if let Some(ss) = entries.iter().find(|e| e.name == "xl/sharedStrings.xml") {
-        let xml = String::from_utf8_lossy(&ss.data);
-        shared_strings = extract_xlsx_shared_strings(&xml);
+/// Lists `(sheet_name, zip_path)` in workbook tab order.
+fn xlsx_sheets(entries: &EntryMap) -> Vec<(String, String)> {
+    const WORKBOOK: &str = "xl/workbook.xml";
+    if let Some(book) = entries.get(WORKBOOK) {
+        let rels = read_part_rels(entries, WORKBOOK);
+        let xml = String::from_utf8_lossy(&book.data);
+        let named: Vec<(String, String)> = iter_xml_elements(&xml, "sheet")
+            .into_iter()
+            .filter_map(|el| {
+                let rid = extract_xml_attr(el, "r:id")?;
+                let rel = rels.iter().find(|r| r.id == rid)?;
+                entries
+                    .contains_key(rel.target.as_str())
+                    .then(|| (extract_xml_attr(el, "name").unwrap_or_default(), rel.target.clone()))
+            })
+            .collect();
+        if !named.is_empty() {
+            return named;
+        }
     }
-
-    let mut sheets: Vec<(usize, &crate::ingest::archive::ArchiveEntry)> = entries
-        .iter()
-        .filter_map(|e| {
-            parse_numbered_xml(&e.name, "xl/worksheets/sheet", ".xml").map(|n| (n, e))
+    let mut numbered: Vec<(usize, &str)> = entries
+        .keys()
+        .filter_map(|&name| {
+            parse_numbered_xml(name, "xl/worksheets/sheet", ".xml").map(|n| (n, name))
         })
         .collect();
-    sheets.sort_by_key(|(n, _)| *n);
+    numbered.sort();
+    numbered
+        .into_iter()
+        .map(|(n, name)| (format!("Sheet {n}"), name.to_string()))
+        .collect()
+}
+
+/// Extracts sheet-by-sheet tabular rows from an `.xlsx` workbook, labelled with the
+/// real sheet names and spreadsheet row numbers.
+pub fn extract_xlsx(bytes: &[u8]) -> Result<Vec<DocSection>, String> {
+    let archive = extract_zip(bytes)?;
+    let entries: EntryMap = archive.iter().map(|e| (e.name.as_str(), e)).collect();
+    let shared_strings = entries
+        .get("xl/sharedStrings.xml")
+        .map(|ss| extract_xlsx_shared_strings(&String::from_utf8_lossy(&ss.data)))
+        .unwrap_or_default();
 
     let mut sections = Vec::new();
-    for (num, entry) in sheets {
-        let xml = String::from_utf8_lossy(&entry.data);
-        let mut rows = Vec::new();
+    for (sheet_name, path) in xlsx_sheets(&entries) {
+        let xml = String::from_utf8_lossy(&entries[path.as_str()].data);
+        let mut rows: Vec<(usize, String)> = Vec::new();
+        let mut row_num = 0usize;
         for row_xml in iter_xml_elements(&xml, "row") {
+            let row_open = row_xml.find('>').map(|p| &row_xml[..=p]).unwrap_or("");
+            // `r` is optional: rows without it directly follow the previous one.
+            row_num = extract_xml_attr(row_open, "r")
+                .and_then(|r| r.trim().parse().ok())
+                .unwrap_or(row_num + 1);
             let mut cells = Vec::new();
             for c_xml in iter_xml_elements(row_xml, "c") {
                 let c_open = c_xml.find('>').map(|p| &c_xml[..=p]).unwrap_or("");
@@ -184,16 +284,16 @@ pub fn extract_xlsx(bytes: &[u8]) -> Result<Vec<DocSection>, String> {
                 }
             }
             if !cells.is_empty() {
-                rows.push(cells.join(" | "));
+                rows.push((row_num, cells.join(" | ")));
             }
         }
         // Group rows into ~25-row sections for crisp section jumping
-        for (chunk_idx, chunk) in rows.chunks(25).enumerate() {
-            let start_row = chunk_idx * 25 + 1;
-            let end_row = start_row + chunk.len() - 1;
+        for chunk in rows.chunks(25) {
+            let (start_row, end_row) = (chunk[0].0, chunk[chunk.len() - 1].0);
+            let text: Vec<&str> = chunk.iter().map(|(_, t)| t.as_str()).collect();
             sections.push(DocSection {
-                label: format!("Sheet {num} · Rows {start_row}-{end_row}"),
-                text: chunk.join("\n"),
+                label: format!("{} · Rows {start_row}-{end_row}", truncate_utf8(&sheet_name, 48)),
+                text: text.join("\n"),
                 line_start: start_row,
                 line_end: end_row,
             });
@@ -378,58 +478,108 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-/// Extracts page-by-page text from a PDF using our pure-Rust PDF parser first,
-/// falling back to host `pdftotext` when CID/ToUnicode font compression is used.
+/// Extracts page-by-page text from a PDF.
+///
+/// Browsers, Word, and most design tools write glyph numbers instead of characters,
+/// which only a font-aware reader can turn back into text, so `pdftotext` goes first.
+/// Without poppler the pure-Rust parser handles simply encoded PDFs, and anything
+/// that does not read like language is dropped rather than indexed as noise.
 pub fn extract_pdf(bytes: &[u8], disk_path: Option<&Path>) -> Vec<DocSection> {
-    let native = extract_pdf_pure_rust(bytes);
-    let native_chars: usize = native.iter().map(|s| s.text.len()).sum();
-    if native_chars >= 40 {
-        return native;
-    }
-
-    // Fallback to `pdftotext -layout` (handles CID fonts, XRef streams, Type0 CMaps)
     let _tmp_guard;
     let pdf_path = if let Some(p) = disk_path {
         _tmp_guard = None;
-        p.to_path_buf()
+        Some(p.to_path_buf())
     } else {
         let p = unique_doc_temp("askme_pdf", "pdf");
-        if std::fs::write(&p, bytes).is_err() {
-            return native;
-        }
         _tmp_guard = Some(TempFileGuard(p.clone()));
-        p
+        std::fs::write(&p, bytes).is_ok().then_some(p)
     };
 
-    let result = Command::new("pdftotext")
-        .stdin(Stdio::null())
-        .arg("-layout")
-        .arg(&pdf_path)
-        .arg("-")
-        .output();
+    if let Some(full) = pdf_path.and_then(|p| run_pdftotext(&p, Duration::from_secs(30))) {
+        let pages = split_pdf_pages(&full);
+        if !pages.is_empty() {
+            return pages;
+        }
+    }
 
-    if let Ok(out) = result {
-        if out.status.success() {
-            let full = String::from_utf8_lossy(&out.stdout);
-            let mut pages = Vec::new();
-            for (idx, page) in full.split('\x0c').enumerate() {
-                let cleaned = normalize_whitespace_preserve_lines(page);
-                if !cleaned.is_empty() {
-                    let lines = cleaned.lines().count().max(1);
-                    pages.push(DocSection {
-                        label: format!("Page {}", idx + 1),
-                        text: cleaned,
-                        line_start: 1,
-                        line_end: lines,
-                    });
-                }
+    let mut native = extract_pdf_pure_rust(bytes);
+    native.retain(|page| reads_like_language(&page.text));
+    native
+}
+
+/// Splits `pdftotext` output on form feeds, keeping true page numbers for blank pages.
+fn split_pdf_pages(full: &str) -> Vec<DocSection> {
+    full.split('\x0c')
+        .enumerate()
+        .filter_map(|(idx, page)| {
+            let text = normalize_whitespace_preserve_lines(page);
+            if text.is_empty() {
+                return None;
             }
-            if !pages.is_empty() {
-                return pages;
+            let line_end = text.lines().count().max(1);
+            Some(DocSection {
+                label: format!("Page {}", idx + 1),
+                text,
+                line_start: 1,
+                line_end,
+            })
+        })
+        .collect()
+}
+
+/// Runs `pdftotext` with bounded time and output, in reading order so sentences in
+/// multi-column pages stay whole. Returns `None` if poppler is missing or fails.
+fn run_pdftotext(path: &Path, timeout: Duration) -> Option<String> {
+    const MAX_TEXT_BYTES: u64 = 32 * 1024 * 1024;
+    let mut child = Command::new("pdftotext")
+        .args(["-q", "-enc", "UTF-8"])
+        .arg(path)
+        .arg("-")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(MAX_TEXT_BYTES).read_to_end(&mut buf);
+        buf
+    });
+
+    let start = Instant::now();
+    while !reader.is_finished() {
+        if start.elapsed() >= timeout {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Output is complete (or over budget); never leave the child running.
+    if start.elapsed() >= timeout {
+        let _ = child.kill();
+    }
+    let out = reader.join().ok()?;
+    if out.len() as u64 >= MAX_TEXT_BYTES {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    (!out.is_empty()).then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Distinguishes extracted language from glyph numbers misread as characters
+/// (`"WKH"` for `"the"`): real text is mostly letters, with vowels among them.
+fn reads_like_language(text: &str) -> bool {
+    let (mut visible, mut letters, mut vowels) = (0usize, 0usize, 0usize);
+    for ch in text.chars().filter(|c| !c.is_whitespace()) {
+        visible += 1;
+        if ch.is_alphabetic() {
+            letters += 1;
+            if !ch.is_ascii() || matches!(ch.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y') {
+                vowels += 1;
             }
         }
     }
-    native
+    letters * 2 >= visible && vowels * 100 >= letters * 24
 }
 
 /// Pure-Rust PDF content-stream text extractor (`FlateDecode` + `Tj`/`TJ` operators).
@@ -617,6 +767,11 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 fn decode_pdf_hex_bytes(bytes: &[u8], out: &mut String) {
     if bytes.is_empty() {
+        return;
+    }
+    // Two-byte codes with a zero high byte are glyph numbers of an embedded font.
+    let mut pairs = bytes.chunks_exact(2);
+    if pairs.remainder().is_empty() && pairs.all(|pair| pair[0] == 0) {
         return;
     }
     // UTF-16BE with BOM

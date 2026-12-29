@@ -15,6 +15,7 @@ Drag and drop files, recursive folders, archives, PDFs, Office decks, source cod
   - **Two-Stage Hybrid Engine**: BM25+ inverted term/cluster postings + PatchNet/TinyDet attribute postings + 256-bit POPCNT binary coarse pre-filter + pure-Rust **HNSW** ANN graph (`M=16, M0=32`), fused with **Reciprocal Rank Fusion (RRF, k=60)** and **Multi-Region MaxSim Late Interaction**.
   - **Separate Clickable Multi-Match Results**: `AskMeIndex::search_matches` lists every distinct matching timestamp, region, page, or passage separately with calibrated relevance thresholds (no bogus `0.0%` noise hits).
 - **Document Visual Ingestion & Bounded OCR**:
+  - Reads PDF text through poppler's `pdftotext`, so PDFs printed from browsers, Word, and design tools are searchable with true page numbers. PowerPoint slides follow presentation order with notes on the right slide, and Excel hits show real sheet names and row numbers.
   - Extracts embedded images natively from `.docx`, `.pptx`, `.xlsx`, `.odt`, `.odp`, `.ods`, `.epub`, and local HTML/Markdown images, and renders PDF pages via `pdftoppm` so vector icons, charts, and diagrams inside PDFs are visually searchable and pinpointed.
   - Runs optional bounded `tesseract` OCR on scanned/image-only PDF pages and text-dense images/video title cards.
   - Hardened archive & format parsers: verified ZLIB Adler-32 / GZIP CRC-32, bounded external archive extraction, UTF-8-safe slicing, TypeScript `.ts` code detection (never misclassified as MPEG-TS video), EPUB spine order, and aligned XLSX shared strings.
