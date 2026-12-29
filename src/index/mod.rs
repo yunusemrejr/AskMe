@@ -12,7 +12,7 @@ use std::time::Instant;
 use crate::index::ann::{HnswIndex, HNSW_EF_SEARCH};
 use crate::ingest::{format_timestamp, get_file_chunk_extras, IngestedChunk, IngestedFile};
 use crate::ml::concepts::{
-    explain_perceptual_match, is_stopword, lookup_concept, query_patch_target, stem, tokenize,
+    explain_perceptual_match, fold_text, is_stopword, lookup_concept, query_patch_target, stem, tokenize,
     Axis, PatchQueryTarget, QueryFacet,
 };
 use crate::ml::detect::{class_name, iou_xyxy, DETECT_CLASSES, DETECT_CLASS_NAMES};
@@ -170,7 +170,7 @@ pub struct AskMeIndex {
     chunk_lens: Vec<u16>,
     /// Average token length across chunks.
     avg_chunk_len: f32,
-    /// Pre-lowercased chunk text (zero allocations during search!).
+    /// Pre-folded (case- and accent-insensitive) chunk text (zero allocations during search!).
     lower_texts: Vec<String>,
     /// Contiguous 256-bit sign sketches for POPCNT Hamming coarse scan.
     sign_bits: Vec<[u64; 4]>,
@@ -341,6 +341,38 @@ impl AskMeIndex {
         });
     }
 
+    /// Re-derives the stored stems of chunks that contain non-ASCII text, so indexes
+    /// written before Unicode folding find their content without being re-indexed.
+    pub(crate) fn refresh_non_ascii_terms(&mut self) {
+        let name_info: Vec<_> = self
+            .files
+            .iter()
+            .map(|f| extract_stems_and_clusters(&f.display_name))
+            .collect();
+        for ch in &mut self.chunks {
+            let Some(file) = self.files.get(ch.file_id) else {
+                continue;
+            };
+            if ch.text.is_ascii() && file.display_name.is_ascii() {
+                continue;
+            }
+            let (mut stems, mut clusters) = extract_stems_and_clusters(&ch.text);
+            let (name_stems, name_clusters) = &name_info[ch.file_id];
+            for s in name_stems {
+                if !stems.contains(s) {
+                    stems.push(s.clone());
+                }
+            }
+            for c in name_clusters {
+                if !clusters.contains(c) {
+                    clusters.push(*c);
+                }
+            }
+            ch.stems = stems;
+            ch.clusters = clusters;
+        }
+    }
+
     fn reindex_ids(&mut self) {
         let mut id_map = HashMap::new();
         for (new_id, f) in self.files.iter_mut().enumerate() {
@@ -397,7 +429,7 @@ impl AskMeIndex {
             all_vecs.push(ch.embedding.clone());
             self.sign_bits.push(ch.embedding.sign_bits());
 
-            let lower = ch.text.to_ascii_lowercase();
+            let lower = fold_text(&ch.text);
             // Count term frequencies from pre-lowercased text for true BM25+
             let mut tf_map: HashMap<String, u16> = HashMap::new();
             let mut tok_count = 0u32;

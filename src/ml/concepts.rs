@@ -826,32 +826,150 @@ pub fn is_intensifier(word: &str) -> bool {
     INTENSIFIERS.contains(&word)
 }
 
-/// Tokenizes text into normalized lowercase words, splitting `camelCase`,
-/// `snake_case`, and punctuation while preserving technical identifiers.
+/// Appends the search-folded form of `ch` to `out`.
+///
+/// Folding makes matching independent of case *and* accents in every script, so
+/// `"calisma"`, `"çalışma"` and `"ÇALIŞMA"` all meet at the same key:
+/// - full Unicode lowercasing (not just ASCII);
+/// - Turkish `I`/`ı`/`İ`/`i` unified to `i`;
+/// - Latin, Greek and Cyrillic letters reduced to their base letter;
+/// - combining marks dropped, so decomposed (NFD) text equals composed (NFC) text.
+///
+/// ASCII input is only lowercased, so English and code behave exactly as before.
+#[inline]
+pub fn fold_char(ch: char, out: &mut String) {
+    if ch.is_ascii() {
+        out.push(ch.to_ascii_lowercase());
+        return;
+    }
+    for lc in ch.to_lowercase() {
+        if is_combining_mark(lc) {
+            continue;
+        }
+        match lc {
+            'à'..='å' | 'ā' | 'ă' | 'ą' | 'ǎ' | 'ạ'..='ặ' => out.push('a'),
+            'æ' => out.push_str("ae"),
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => out.push('c'),
+            'ď' | 'đ' | 'ð' | 'ḍ' => out.push('d'),
+            'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ẹ'..='ệ' => out.push('e'),
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'ǧ' => out.push('g'),
+            'ĥ' | 'ħ' | 'ḥ' => out.push('h'),
+            'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' | 'ỉ' | 'ị' => out.push('i'),
+            'ĵ' => out.push('j'),
+            'ķ' => out.push('k'),
+            'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => out.push('l'),
+            'ñ' | 'ń' | 'ņ' | 'ň' => out.push('n'),
+            'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ơ' | 'ǒ' | 'ọ'..='ợ' => out.push('o'),
+            'œ' => out.push_str("oe"),
+            'ŕ' | 'ŗ' | 'ř' => out.push('r'),
+            'ś' | 'ŝ' | 'ş' | 'š' | 'ș' | 'ṣ' => out.push('s'),
+            'ß' => out.push_str("ss"),
+            'ţ' | 'ť' | 'ŧ' | 'ț' | 'ṭ' => out.push('t'),
+            'þ' => out.push_str("th"),
+            'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ư' | 'ǔ' | 'ụ'..='ự' => out.push('u'),
+            'ŵ' => out.push('w'),
+            'ý' | 'ÿ' | 'ŷ' | 'ỳ'..='ỹ' => out.push('y'),
+            'ź' | 'ż' | 'ž' | 'ẓ' => out.push('z'),
+            // Greek tonos / dialytika and final sigma
+            'ά' => out.push('α'),
+            'έ' => out.push('ε'),
+            'ή' => out.push('η'),
+            'ί' | 'ϊ' | 'ΐ' => out.push('ι'),
+            'ό' => out.push('ο'),
+            'ύ' | 'ϋ' | 'ΰ' => out.push('υ'),
+            'ώ' => out.push('ω'),
+            'ς' => out.push('σ'),
+            // Cyrillic letters that also exist as base letter + combining mark
+            'ё' | 'ѐ' => out.push('е'),
+            'й' | 'ѝ' => out.push('и'),
+            'ї' => out.push('і'),
+            'ў' => out.push('у'),
+            'ѓ' => out.push('г'),
+            'ќ' => out.push('к'),
+            other => out.push(other),
+        }
+    }
+}
+
+/// Folds a whole string with [`fold_char`], keeping punctuation and whitespace.
+pub fn fold_text(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        fold_char(ch, &mut out);
+    }
+    out
+}
+
+/// Combining diacritics that attach to the previous letter and never split a word.
+#[inline]
+pub fn is_combining_mark(ch: char) -> bool {
+    matches!(ch, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{20D0}'..='\u{20FF}')
+}
+
+/// Scripts written without spaces between words (Han, Hiragana, Katakana).
+#[inline]
+pub fn is_unspaced_script(ch: char) -> bool {
+    matches!(ch,
+        '\u{3040}'..='\u{30FF}'
+        | '\u{3400}'..='\u{4DBF}'
+        | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{20000}'..='\u{2FA1F}')
+}
+
+/// Emits a run of unspaced script as overlapping character pairs (`"議事録"` ->
+/// `"議事"`, `"事録"`) so any part of a sentence can be found.
+fn flush_unspaced_run(run: &mut Vec<char>, tokens: &mut Vec<String>) {
+    match run.len() {
+        0 => {}
+        1 => tokens.push(run[0].to_string()),
+        _ => tokens.extend(run.windows(2).map(|w| w.iter().collect::<String>())),
+    }
+    run.clear();
+}
+
+/// Tokenizes text into search-folded words (see [`fold_char`]), splitting
+/// `camelCase`, `snake_case`, and punctuation while preserving technical
+/// identifiers, and pairing up characters of scripts written without spaces.
 pub fn tokenize(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
+    let mut run: Vec<char> = Vec::new();
     let mut prev_lower = false;
 
     for ch in text.chars() {
+        if is_combining_mark(ch) {
+            continue;
+        }
+        if is_unspaced_script(ch) && ch.is_alphanumeric() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            run.push(ch);
+            prev_lower = false;
+            continue;
+        }
+        flush_unspaced_run(&mut run, &mut tokens);
         if ch.is_alphanumeric() {
             // Split camelCase boundaries while keeping acronyms intact
             if ch.is_uppercase() && prev_lower && cur.len() >= 2 {
-                tokens.push(cur.to_ascii_lowercase());
-                cur.clear();
+                tokens.push(std::mem::take(&mut cur));
             }
-            cur.push(ch);
+            fold_char(ch, &mut cur);
             prev_lower = ch.is_lowercase();
         } else {
             if !cur.is_empty() {
-                tokens.push(cur.to_ascii_lowercase());
-                cur.clear();
+                tokens.push(std::mem::take(&mut cur));
             }
             prev_lower = false;
         }
     }
+    flush_unspaced_run(&mut run, &mut tokens);
     if !cur.is_empty() {
-        tokens.push(cur.to_ascii_lowercase());
+        tokens.push(cur);
     }
     tokens
 }
@@ -1386,6 +1504,43 @@ mod tests {
         assert!(is_stopword("the"));
         assert!(is_stopword("sounds"));
         assert!(!is_stopword("tinfoil"));
+    }
+
+    #[test]
+    fn folding_ignores_case_and_accents_in_every_script() {
+        for (a, b) in [
+            ("ÇALIŞMA", "calisma"),
+            ("çalışma", "CALISMA"),
+            ("İSTANBUL", "istanbul"),
+            ("DIŞARI", "dışarı"),
+            ("CAFÉ", "cafe"),
+            ("Straße", "STRASSE"),
+            ("Łódź", "lodz"),
+            ("Tiếng Việt", "tieng viet"),
+            ("МОСКВА", "москва"),
+            ("отчёт", "ОТЧЕТ"),
+            ("ΑΘΉΝΑ", "αθηνα"),
+        ] {
+            assert_eq!(fold_text(a), fold_text(b), "{a} vs {b}");
+        }
+        // Decomposed (macOS-style) text must equal composed text.
+        assert_eq!(tokenize("re\u{0301}sume\u{0301}"), tokenize("résumé"));
+        assert_eq!(tokenize("и\u{0306}од"), tokenize("йод"));
+    }
+
+    #[test]
+    fn ascii_tokenization_is_unchanged() {
+        assert_eq!(
+            tokenize("getUserName() HTTPServer snake_case x86-64"),
+            ["get", "user", "name", "httpserver", "snake", "case", "x86", "64"]
+        );
+        assert_eq!(fold_text("Hello, World!"), "hello, world!");
+    }
+
+    #[test]
+    fn unspaced_scripts_become_overlapping_pairs() {
+        assert_eq!(tokenize("会議の議事録"), ["会議", "議の", "の議", "議事", "事録"]);
+        assert_eq!(tokenize("iPhone用ケース"), ["iphone", "用ケ", "ケー", "ース"]);
     }
 
     #[test]

@@ -357,6 +357,7 @@ pub fn load_index(path: &Path) -> Result<AskMeIndex, String> {
         });
     }
 
+    index.refresh_non_ascii_terms();
     index.rebuild_online_stats();
     Ok(index)
 }
