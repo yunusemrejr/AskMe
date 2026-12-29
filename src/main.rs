@@ -15,6 +15,7 @@ use askme::ml::AskMeEncoder;
 use askme::objects::DetectedObject;
 use askme::ui::{run_gui, GuiOptions};
 use askme::ml::Modality;
+use askme::index::SearchResponse;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -75,6 +76,8 @@ fn main() {
                 i += 1;
                 query = Some(args[i].clone());
             }
+            "--json" => cli_mode = true, // Handled by `OutputOptions`.
+            "--limit" if i + 1 < args.len() => i += 1,
             "--select" if i + 1 < args.len() => {
                 i += 1;
                 select_row = args[i].parse().ok();
@@ -183,7 +186,12 @@ fn run_cli(
     }
 
     if let Some(q) = query {
-        let resp = index.search_matches(&q, &encoder, None, 40);
+        let output = OutputOptions::from_args();
+        let resp = index.search_matches(&q, &encoder, None, output.limit);
+        if output.json {
+            print_json(&q, &resp);
+            return;
+        }
         let ms = resp.elapsed_us as f64 / 1000.0;
         println!(
             "\nQuery: \"{q}\" ({} matches across {} files in {:.2} ms)",
@@ -255,6 +263,8 @@ fn print_help() {
          OPTIONS:\n  \
            --cli                Run in headless terminal mode\n  \
            -q, --query <TEXT>   Search query (pre-fills GUI or runs in CLI)\n  \
+           --json               Print query results as JSON\n  \
+           --limit <N>          Print at most N results (default 40)\n  \
            --index <PATH>       Custom index file path (default ~/.local/share/askme/index.akm)\n  \
            --stats              Print index counts and vector footprint\n  \
            --objects            CLI query output includes tracked objects and timeline spans\n  \
@@ -265,7 +275,13 @@ fn print_help() {
            --select <N>         Auto-select Nth result row on startup\n  \
            --muted              Start inline media player muted\n  \
            -v, --version        Show version\n  \
-           -h, --help           Show this help",
+           -h, --help           Show this help\n\n\
+         SEARCH OPERATORS:\n  \
+           \"exact phrase\"       These words next to each other\n  \
+           -word                Leave out sections containing a word (or -\"some words\")\n  \
+           type:pdf             Extension or kind: image, video, audio, code, documents, text\n  \
+           name:report          File name contains this\n  \
+           in:projects          Path contains this",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -306,6 +322,75 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// How search results are printed (`--json`, `--limit`).
+struct OutputOptions {
+    json: bool,
+    limit: usize,
+}
+
+impl OutputOptions {
+    fn from_args() -> Self {
+        let args: Vec<String> = std::env::args().collect();
+        let limit = args.windows(2).rfind(|w| w[0] == "--limit").map(|w| w[1].parse());
+        let limit = match limit {
+            None => 40,
+            Some(Ok(n)) if n > 0 => n,
+            Some(_) => {
+                eprintln!("--limit needs a number above 0");
+                std::process::exit(2);
+            }
+        };
+        Self {
+            json: args.iter().any(|a| a == "--json"),
+            limit,
+        }
+    }
+}
+
+/// Prints results as one JSON object, for scripts.
+fn print_json(query: &str, resp: &SearchResponse) {
+    let text = |s: &str| format!("\"{}\"", json_escape(s));
+    let numbers = |v: &[f32]| {
+        let parts: Vec<String> = v.iter().map(|x| format!("{x:.4}")).collect();
+        format!("[{}]", parts.join(","))
+    };
+    let matches: Vec<String> = resp
+        .matches
+        .iter()
+        .map(|m| {
+            let mut fields = vec![
+                format!("\"path\":{}", text(&m.source_path)),
+                format!("\"name\":{}", text(&m.display_name)),
+                format!("\"type\":{}", text(m.modality.short_tag())),
+                format!("\"location\":{}", text(&m.hit.location)),
+                format!("\"score\":{:.4}", m.score),
+                format!("\"snippet\":{}", text(&m.hit.span.snippet)),
+            ];
+            if let Some(member) = &m.archive_member {
+                fields.push(format!("\"archive_member\":{}", text(member)));
+            }
+            if matches!(m.modality, Modality::Audio | Modality::Video) {
+                fields.push(format!("\"start_sec\":{:.3}", m.hit.start_sec));
+                fields.push(format!("\"end_sec\":{:.3}", m.hit.end_sec));
+            }
+            if let Some(bbox) = &m.hit.matched_bbox {
+                fields.push(format!("\"bbox\":{}", numbers(bbox)));
+            }
+            if let Some(label) = m.hit.region_label.as_deref().filter(|l| !l.is_empty()) {
+                fields.push(format!("\"region\":{}", text(label)));
+            }
+            format!("{{{}}}", fields.join(","))
+        })
+        .collect();
+    println!(
+        "{{\"query\":{},\"files_matched\":{},\"elapsed_ms\":{:.3},\"matches\":[{}]}}",
+        text(query),
+        resp.total_files_matched,
+        resp.elapsed_us as f64 / 1000.0,
+        matches.join(",")
+    );
 }
 
 fn bench_index_growth() -> (usize, usize, f64) {

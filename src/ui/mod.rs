@@ -324,6 +324,10 @@ pub fn run_gui(opts: GuiOptions) {
             search_entry as *mut GtkEntry,
             cstr("Search videos, documents, images, audio, and code…").as_ptr(),
         );
+        gtk_widget_set_tooltip_text(
+            search_entry,
+            cstr("\"exact phrase\"   -exclude   type:pdf   name:report   in:folder").as_ptr(),
+        );
         gtk_widget_set_hexpand(search_entry, TRUE);
         gtk_box_pack_start(search_row as *mut GtkBox, search_entry, TRUE, TRUE, 0);
         gtk_box_pack_start(search_bar as *mut GtkBox, search_row, FALSE, FALSE, 0);
