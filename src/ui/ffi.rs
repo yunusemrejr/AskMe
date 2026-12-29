@@ -39,6 +39,9 @@ pub const GTK_FILE_CHOOSER_ACTION_OPEN: c_int = 0;
 pub const GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER: c_int = 2;
 pub const GTK_RESPONSE_ACCEPT: c_int = -3;
 pub const GTK_RESPONSE_CANCEL: c_int = -6;
+pub const GTK_DIALOG_MODAL: c_int = 1;
+pub const GTK_MESSAGE_WARNING: c_int = 1;
+pub const GTK_BUTTONS_NONE: c_int = 0;
 pub const GTK_SELECTION_SINGLE: c_int = 1;
 pub const GTK_ALIGN_FILL: c_int = 0;
 pub const GTK_ALIGN_START: c_int = 1;
@@ -397,6 +400,25 @@ extern "C" {
     );
     pub fn gtk_file_chooser_get_filenames(chooser: *mut GtkFileChooser) -> *mut GSListNode;
     pub fn gtk_dialog_run(dialog: *mut GtkDialog) -> gint;
+    pub fn gtk_dialog_add_button(
+        dialog: *mut GtkDialog,
+        button_text: *const c_char,
+        response_id: gint,
+    ) -> *mut GtkWidget;
+    pub fn gtk_dialog_set_default_response(dialog: *mut GtkDialog, response_id: gint);
+    pub fn gtk_message_dialog_new(
+        parent: *mut GtkWindow,
+        flags: c_int,
+        type_: c_int,
+        buttons: c_int,
+        message_format: *const c_char,
+        ...
+    ) -> *mut GtkWidget;
+    pub fn gtk_message_dialog_format_secondary_text(
+        message_dialog: *mut GtkDialog,
+        message_format: *const c_char,
+        ...
+    );
 
     // Cairo 2D Vector & Pixel Graphics
     pub fn cairo_set_source_rgba(cr: *mut cairo_t, r: c_double, g: c_double, b: c_double, a: c_double);
@@ -685,6 +707,43 @@ pub fn open_native_chooser(parent: *mut GtkWindow, folders: bool) -> Vec<PathBuf
         gtk_widget_destroy(dialog);
     }
     out
+}
+
+/// Shows a modal warning with a safe default button and an optional second action.
+/// Returns `true` only when the person picks `action`; Escape and Enter do not.
+pub fn show_warning(
+    parent: *mut GtkWindow,
+    title: &str,
+    detail: &str,
+    dismiss: &str,
+    action: Option<&str>,
+) -> bool {
+    let (fmt, title, detail) = (cstr("%s"), cstr(title), cstr(detail));
+    // SAFETY: every string outlives the calls, texts go through a "%s" format so their
+    // content is never interpreted, and the dialog is destroyed before returning.
+    unsafe {
+        let dialog = gtk_message_dialog_new(
+            parent,
+            GTK_DIALOG_MODAL,
+            GTK_MESSAGE_WARNING,
+            GTK_BUTTONS_NONE,
+            fmt.as_ptr(),
+            title.as_ptr(),
+        );
+        if dialog.is_null() {
+            return false;
+        }
+        let dlg = dialog as *mut GtkDialog;
+        gtk_message_dialog_format_secondary_text(dlg, fmt.as_ptr(), detail.as_ptr());
+        gtk_dialog_add_button(dlg, cstr(dismiss).as_ptr(), GTK_RESPONSE_CANCEL);
+        if let Some(label) = action {
+            gtk_dialog_add_button(dlg, cstr(label).as_ptr(), GTK_RESPONSE_ACCEPT);
+        }
+        gtk_dialog_set_default_response(dlg, GTK_RESPONSE_CANCEL);
+        let accepted = gtk_dialog_run(dlg) == GTK_RESPONSE_ACCEPT;
+        gtk_widget_destroy(dialog);
+        accepted
+    }
 }
 
 /// Appends a closed rounded rectangle path to a Cairo context.

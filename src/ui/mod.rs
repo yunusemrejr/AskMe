@@ -26,7 +26,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::index::store::{default_index_path, load_index, save_index};
+use crate::index::store::{default_index_path, load_or_recover, save_index, OpenedIndex};
 use crate::index::{AskMeIndex, SearchMatch};
 use crate::ingest::media::decode_image_preview;
 use crate::ingest::{format_timestamp, ingest_paths_parallel, IngestProgress, IngestedFile};
@@ -218,7 +218,13 @@ pub fn run_gui(opts: GuiOptions) {
 
     let encoder = Arc::new(AskMeEncoder::new());
     let index_path = opts.index_path.unwrap_or_else(default_index_path);
-    let index = load_index(&index_path).unwrap_or_else(|_| AskMeIndex::new());
+    let OpenedIndex {
+        index,
+        notice: index_notice,
+    } = load_or_recover(&index_path).unwrap_or_else(|e| OpenedIndex {
+        index: AskMeIndex::new(),
+        notice: Some(format!("Details: {e}. New files cannot be saved until this is fixed.")),
+    });
 
     let mut player = MediaPlayer::new();
     player.muted = opts.start_muted;
@@ -756,6 +762,15 @@ pub fn run_gui(opts: GuiOptions) {
         gtk_widget_hide(doc_toggle_btn);
         let st = &mut *state_ptr;
         st.refresh_corpus_view();
+        if let Some(notice) = index_notice {
+            show_warning(
+                window as *mut GtkWindow,
+                "AskMe could not open your index",
+                &notice,
+                "Continue",
+                None,
+            );
+        }
         if !opts.initial_paths.is_empty() {
             st.start_ingestion(opts.initial_paths);
         } else if let Some(q) = st.pending_initial_query.take() {
@@ -2446,13 +2461,27 @@ extern "C" fn on_add_folder(_btn: *mut GtkWidget, data: gpointer) {
 extern "C" fn on_clear(_btn: *mut GtkWidget, data: gpointer) {
     unsafe {
         let st = &mut *(data as *mut AppState);
+        let (files, _) = st.index.counts();
+        let confirmed = show_warning(
+            st.window as *mut GtkWindow,
+            &format!("Clear {files} {} from AskMe?", if files == 1 { "file" } else { "files" }),
+            "Your original files are not touched, but searching them again means indexing them again.",
+            "Cancel",
+            Some("Clear"),
+        );
+        if !confirmed {
+            return;
+        }
         st.player.clear_media();
         st.preview_cache.clear();
         st.preview_cache_order.clear();
         st.index.clear();
-        let _ = save_index(&st.index, &st.index_path);
-        st.set_status("Index cleared · Drop new files anytime");
+        let saved = save_index(&st.index, &st.index_path);
         st.refresh_corpus_view();
+        match saved {
+            Ok(()) => st.set_status("Index cleared · Drop new files anytime"),
+            Err(e) => st.set_status(&format!("Could not clear the saved index: {e}")),
+        }
     }
 }
 
