@@ -40,6 +40,20 @@ Pass files/folders or `--dark`:
 ./run.sh --dark ~/Documents ~/Videos/demo.mp4
 ```
 
+### Search operators
+
+Works in the search box and with `--query`, alongside natural language:
+
+| Operator | Finds |
+| --- | --- |
+| `"annual report"` | these words next to each other, also across line breaks and in `annualReport` |
+| `-draft`, `-"old plan"` | sections without these words |
+| `type:pdf`, `type:image,video` | files with this extension or of this kind (`image`, `video`, `audio`, `code`, `documents`, `text`) |
+| `name:report` | files whose name contains this |
+| `in:projects`, `in:"My Files"` | files whose path contains this |
+
+`type:`, `name:`, and `in:` can be negated (`-type:zip`), and used alone to list files.
+
 ### Install as a native Linux desktop app
 
 ```bash
@@ -52,6 +66,7 @@ Installs `~/.local/bin/askme`, `~/.local/share/applications/askme.desktop`, and 
 
 ```bash
 ./run.sh --cli --add ./my_folder --query "a tinfoil icon" --objects
+./run.sh --cli --query 'budget type:pdf' --json --limit 10
 ./run.sh --cli --stats
 ./run.sh --cli --clear
 ./run.sh --bench

@@ -3,6 +3,7 @@
 //! Online Corpus Adaptation (BM25+ IDF, NPMI Expansion, Isotropic Mean-Centering),
 //! and Separate Clickable Multi-Match Ranking Engine.
 
+pub mod query;
 pub mod ann;
 pub mod store;
 
@@ -11,6 +12,7 @@ use std::time::Instant;
 
 use crate::index::ann::{HnswIndex, HNSW_EF_SEARCH};
 use crate::ingest::{format_timestamp, get_file_chunk_extras, IngestedChunk, IngestedFile};
+use crate::index::query::SearchQuery;
 use crate::ml::concepts::{
     explain_perceptual_match, is_stopword, lookup_concept, query_patch_target, stem, tokenize,
     Axis, PatchQueryTarget, QueryFacet,
@@ -523,7 +525,9 @@ impl AskMeIndex {
         limit: usize,
     ) -> SearchResponse {
         let t0 = Instant::now();
-        let file_cap = limit.clamp(12, 32);
+        // A question is about its best few files; an empty query lists everything.
+        let browsing = SearchQuery::parse(query).text.trim().is_empty();
+        let file_cap = if browsing { limit } else { limit.clamp(12, 32) };
         let (file_results, modality_counts, total_files_matched) =
             self.search_internal_with_counts(query, encoder, modality_filter, file_cap);
         let mut matches = Vec::with_capacity(limit.min(128));
@@ -571,6 +575,7 @@ impl AskMeIndex {
     /// Searches the entire multimodal index with two-stage hybrid retrieval,
     /// Multi-Region MaxSim, and Reciprocal Rank Fusion (RRF, k=60), returning
     /// file-level results with all distinct section/timestamp/region hits.
+    /// See [`query`] for the operators `query` may contain.
     pub fn search(
         &self,
         query: &str,
@@ -589,18 +594,14 @@ impl AskMeIndex {
         modality_filter: Option<Modality>,
         limit: usize,
     ) -> (Vec<FileSearchResult>, [usize; 6], usize) {
-        let trimmed = query.trim();
+        let parsed = SearchQuery::parse(query);
+        let trimmed = parsed.text.trim();
         if self.files.is_empty() {
             return (Vec::new(), [0; 6], 0);
         }
+        let allowed = parsed.allowed_chunks(self);
         if trimmed.is_empty() {
-            let mut counts = [0usize; 6];
-            for f in &self.files {
-                counts[f.modality as usize] += 1;
-            }
-            let browsed = self.browse_all(modality_filter, limit);
-            let total = browsed.len();
-            return (browsed, counts, total);
+            return self.browse_all(modality_filter, allowed.as_deref(), limit);
         }
 
         let q = encoder.encode_query(trimmed);
@@ -672,7 +673,7 @@ impl AskMeIndex {
             &query_i8,
             &expanded_stems,
             positive_class_mask,
-            None,
+            allowed.as_deref(),
         );
 
         // Stage 2: Exact Calibrated Scoring + Multi-Region MaxSim + RRF (k=60)
@@ -748,6 +749,13 @@ impl AskMeIndex {
                 base_score
             } else {
                 (0.86 * base_score + 0.14 * rrf_norm * base_score.max(0.25)).clamp(0.0, 1.0)
+            };
+
+            // Containing the exact phrase is a match by definition, however it scores.
+            let final_score = if parsed.requires_phrase() {
+                0.5 + 0.5 * final_score
+            } else {
+                final_score
             };
 
             let floor = if pure_visual_query
@@ -898,13 +906,15 @@ impl AskMeIndex {
         query_i8: &Int8Vec,
         expanded_stems: &HashMap<String, f32>,
         positive_class_mask: u32,
-        modality_filter: Option<Modality>,
+        allowed: Option<&[bool]>,
     ) -> Vec<usize> {
         let n = self.chunks.len();
-        if n <= 512 {
-            return (0..n)
-                .filter(|&cid| modality_filter.is_none_or(|mf| self.chunks[cid].modality == mf))
-                .collect();
+        let is_allowed = |cid: usize| allowed.is_none_or(|a| a[cid]);
+        let n_allowed = allowed.map_or(n, |a| a.iter().filter(|&&ok| ok).count());
+        // Few enough to score them all. When operators narrow the corpus, that also makes
+        // sure nothing is missed because better matches elsewhere filled the shortlists.
+        if n <= 512 || (allowed.is_some() && n_allowed <= 4096) {
+            return (0..n).filter(|&cid| is_allowed(cid)).collect();
         }
 
         let mut seen = vec![0u8; n];
@@ -927,7 +937,7 @@ impl AskMeIndex {
                 let df = postings.len() as f32;
                 let idf = (((total_f + 1.0) / (df + 0.5)).ln() + 1.0).max(0.2);
                 for &(cid, tf) in postings {
-                    if modality_filter.is_some_and(|mf| self.chunks[cid].modality != mf) {
+                    if !is_allowed(cid) {
                         continue;
                     }
                     let dl = self.chunk_lens.get(cid).copied().unwrap_or(1) as f32;
@@ -942,7 +952,7 @@ impl AskMeIndex {
             if let Some(fcl) = facet.cluster {
                 if let Some(postings) = self.cluster_postings.get(&fcl) {
                     for &cid in postings.iter().take(256) {
-                        if modality_filter.is_some_and(|mf| self.chunks[cid].modality != mf) {
+                        if !is_allowed(cid) {
                             continue;
                         }
                         *bm25_acc.entry(cid).or_insert(0.0) += 0.65 * facet.weight;
@@ -953,7 +963,7 @@ impl AskMeIndex {
         for (st, &w) in expanded_stems {
             if let Some(postings) = self.term_postings.get(st) {
                 for &(cid, _) in postings.iter().take(48) {
-                    if modality_filter.is_some_and(|mf| self.chunks[cid].modality != mf) {
+                    if !is_allowed(cid) {
                         continue;
                     }
                     *bm25_acc.entry(cid).or_insert(0.0) += 0.35 * w;
@@ -975,7 +985,7 @@ impl AskMeIndex {
             for &(attr_idx, w) in &patch_target.positive_attr_indices {
                 if attr_idx < PATCH_ATTRS {
                     for &cid in &self.attr_postings[attr_idx] {
-                        if modality_filter.is_some_and(|mf| self.chunks[cid].modality != mf) {
+                        if !is_allowed(cid) {
                             continue;
                         }
                         *attr_hits.entry(cid).or_insert(0.0) += w;
@@ -987,7 +997,7 @@ impl AskMeIndex {
             for cls_id in 0..DETECT_CLASSES {
                 if (positive_class_mask & (1u32 << cls_id)) != 0 {
                     for &cid in &self.class_postings[cls_id] {
-                        if modality_filter.is_some_and(|mf| self.chunks[cid].modality != mf) {
+                        if !is_allowed(cid) {
                             continue;
                         }
                         *attr_hits.entry(cid).or_insert(0.0) += 1.2;
@@ -1006,12 +1016,12 @@ impl AskMeIndex {
 
         // (c) 256-bit POPCNT Hamming coarse top-96 + HNSW ANN top-48
         for (cid, _) in self.hnsw.hamming_topk(&query_i8.sign_bits(), 96) {
-            if modality_filter.is_none_or(|mf| self.chunks[cid].modality == mf) {
+            if is_allowed(cid) {
                 push_cand(cid);
             }
         }
         for (cid, _) in self.hnsw.search(query_i8, 48, HNSW_EF_SEARCH) {
-            if modality_filter.is_none_or(|mf| self.chunks[cid].modality == mf) {
+            if is_allowed(cid) {
                 push_cand(cid);
             }
         }
@@ -1019,22 +1029,35 @@ impl AskMeIndex {
         out
     }
 
-    /// Returns all indexed files cleanly when the search box is empty.
+    /// Lists indexed files when there is nothing to rank by: an empty search box, or
+    /// only operators such as `type:pdf`. Counts cover all files, not just the first `limit`.
     fn browse_all(
         &self,
         modality_filter: Option<Modality>,
+        allowed: Option<&[bool]>,
         limit: usize,
-    ) -> Vec<FileSearchResult> {
-        let mut out = Vec::new();
-        for file in &self.files {
-            if let Some(mf) = modality_filter {
-                if file.modality != mf {
-                    continue;
-                }
+    ) -> (Vec<FileSearchResult>, [usize; 6], usize) {
+        let mut first_chunk = vec![None; self.files.len()];
+        for ch in self.chunks.iter().filter(|c| allowed.is_none_or(|a| a[c.id])) {
+            if let Some(slot) = first_chunk.get_mut(ch.file_id) {
+                slot.get_or_insert(ch);
             }
-            let Some(first_ch) = self.chunks.iter().find(|c| c.file_id == file.id) else {
+        }
+        let mut counts = [0usize; 6];
+        let mut total = 0usize;
+        let mut out = Vec::new();
+        for (file, first_ch) in self.files.iter().zip(first_chunk) {
+            let Some(first_ch) = first_ch else {
                 continue;
             };
+            counts[file.modality as usize] += 1;
+            if modality_filter.is_some_and(|mf| file.modality != mf) {
+                continue;
+            }
+            total += 1;
+            if out.len() >= limit {
+                continue;
+            }
             let snippet = first_ch
                 .text
                 .lines()
@@ -1078,11 +1101,8 @@ impl AskMeIndex {
                 hits: vec![hit],
                 timeline_heat: Vec::new(),
             });
-            if out.len() >= limit {
-                break;
-            }
         }
-        out
+        (out, counts, total)
     }
 
     /// Core multimodal scoring returning `(calibrated_score, bm25_raw, dense_sim, region_hits)`.
