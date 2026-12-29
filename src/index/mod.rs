@@ -6,7 +6,7 @@
 pub mod ann;
 pub mod store;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use crate::index::ann::{HnswIndex, HNSW_EF_SEARCH};
@@ -31,6 +31,8 @@ const MIN_HIT_SCORE: f32 = 0.14;
 const MIN_VISUAL_ONLY_SCORE: f32 = 0.20;
 const MIN_REGION_MATCH_SCORE: f32 = 0.28;
 const MAX_HITS_PER_FILE: usize = 24;
+/// Share of the query's words a file name must contain to count as a match by name.
+const MIN_NAME_COVERAGE: f32 = 0.5;
 const ATTR_POSTING_THRESHOLD: u8 = 110;
 
 /// Stored metadata for one indexed source file or archive member.
@@ -717,12 +719,14 @@ impl AskMeIndex {
         let dense_rank_map = build_rank_map(&mut dense_ranks);
         let region_rank_map = build_rank_map(&mut region_ranks);
 
+        let mut name_matches = NameMatches::new(self, &q);
         let n_cand = raw_entries.len().max(1);
         let rrf_max = 3.0 / (RRF_K + 1.0);
         let mut per_file_scores: HashMap<usize, Vec<(usize, f32, Vec<RegionScore>)>> = HashMap::new();
 
         for (cid, base_score, bm25_raw, _dense_raw, region_hits) in raw_entries {
             let ch = &self.chunks[cid];
+            name_matches.consider(ch.file_id);
             let mut rrf = 0.0f32;
             if let Some(&r) = lex_rank_map.get(&cid) {
                 if bm25_raw > 0.0 {
@@ -760,12 +764,25 @@ impl AskMeIndex {
                 MIN_HIT_SCORE
             };
             if final_score < floor && !has_region_hit {
+                // Photos, videos, and recordings score by what they show or sound like,
+                // so one that only matches by name ends up here.
+                name_matches.offer(ch.file_id, cid, final_score);
                 continue;
             }
             per_file_scores
                 .entry(ch.file_id)
                 .or_default()
                 .push((cid, final_score, region_hits));
+        }
+
+        // A media file found by name shows once, at its best moment, not at every second.
+        for (file_id, (coverage, fallback)) in name_matches.into_found() {
+            let score = 0.4 + 0.5 * coverage;
+            let sections = per_file_scores.entry(file_id).or_default();
+            match sections.iter_mut().max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0))) {
+                Some(best) => best.1 = best.1.max(score),
+                None => sections.extend(fallback.map(|(cid, _)| (cid, score, Vec::new()))),
+            }
         }
 
         // Fast lightweight file ranking BEFORE constructing expensive SectionHits/text spans!
@@ -1356,6 +1373,73 @@ fn build_rank_map(items: &mut [(usize, f32)]) -> HashMap<usize, usize> {
         map.insert(cid, rank);
     }
     map
+}
+
+/// Media files whose name contains the query's words. Text files need no such help:
+/// their names are already part of what every section is searched by.
+struct NameMatches<'a> {
+    index: &'a AskMeIndex,
+    query: &'a QueryEncoding,
+    /// Per file: share of the query found in its name, and its best otherwise
+    /// discarded section.
+    files: BTreeMap<usize, (f32, Option<(usize, f32)>)>,
+}
+
+impl<'a> NameMatches<'a> {
+    fn new(index: &'a AskMeIndex, query: &'a QueryEncoding) -> Self {
+        Self {
+            index,
+            query,
+            files: BTreeMap::new(),
+        }
+    }
+
+    /// Checks the name of a candidate's file, once per file.
+    fn consider(&mut self, file_id: usize) {
+        let (index, query) = (self.index, self.query);
+        self.files
+            .entry(file_id)
+            .or_insert_with(|| (name_coverage(&index.files[file_id], query), None));
+    }
+
+    /// Remembers a section that did not qualify by itself, in case the name does.
+    fn offer(&mut self, file_id: usize, cid: usize, score: f32) {
+        if let Some((_, best)) = self.files.get_mut(&file_id) {
+            if best.is_none_or(|(_, s)| score > s) {
+                *best = Some((cid, score));
+            }
+        }
+    }
+
+    fn into_found(self) -> impl Iterator<Item = (usize, (f32, Option<(usize, f32)>))> {
+        self.files.into_iter().filter(|(_, (coverage, _))| *coverage >= MIN_NAME_COVERAGE)
+    }
+}
+
+fn name_coverage(file: &FileEntry, q: &QueryEncoding) -> f32 {
+    if file.modality.is_textual() {
+        return 0.0;
+    }
+    let name: HashSet<String> = tokenize(&file.display_name).iter().map(|t| stem(t)).collect();
+    let (mut found, mut total) = (0.0f32, 0.0f32);
+    for facet in &q.facets {
+        let in_name = name.contains(&facet.stem);
+        if facet.negated {
+            if in_name {
+                return 0.0;
+            }
+            continue;
+        }
+        total += facet.weight;
+        if in_name {
+            found += facet.weight;
+        }
+    }
+    if total > 0.0 {
+        found / total
+    } else {
+        0.0
+    }
 }
 
 /// Scores every [`VisualRegion`] in a chunk against [`PatchQueryTarget`] and class
